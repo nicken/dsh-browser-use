@@ -24,7 +24,7 @@ overview; the deep architecture and security notes live in the repository's
 
 ## Quick start
 
-Requires a Linux Docker host (the image runs Xvfb, x11vnc, noVNC, openbox and Playwright Chromium).
+Requires a Linux Docker host (the image runs Xvfb, TigerVNC x0vncserver, noVNC, openbox and Playwright Chromium).
 
 ```bash
 cd mcp                      # repository root; use the project root when checked out standalone
@@ -118,7 +118,7 @@ The control plane, noVNC and CDP ports listen on `127.0.0.1` by default. Keep it
 endpoint is privileged (it can drive browsers and evaluate JavaScript). `MCP_TOKEN`, when set,
 covers `/mcp` and the dashboard/REST API, but it is a plaintext bearer token — put a TLS-terminating,
 authenticating proxy in front of `/mcp` if it must leave loopback. noVNC has no password, so never
-publish the noVNC/x11vnc ports, and treat `data/artifacts` (video, trace, console/network captures)
+publish the noVNC/x0vncserver ports, and treat `data/artifacts` (video, trace, console/network captures)
 as sensitive. See [../docs/SECURITY.md](../docs/SECURITY.md) for the full threat model.
 
 ## Documentation map
