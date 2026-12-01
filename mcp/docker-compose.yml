@@ -32,4 +32,7 @@ services:
       # 驱动工具（navigate/click/...）：单 MCP 模式下保持开启
       MCP_DRIVER_TOOLS: "1"
       ARTIFACTS_KEEP: "20"        # 归档保留份数，超出删最旧
+      # 冻结无限循环动画（转圈/流光背景）：无 GPU 容器里这类整屏动画能把 CPU 打到 400%+；
+      # 只暂停 iterations=Infinity 的动画，一次性入场动画不受影响。0 = 关闭
+      FREEZE_ANIMATIONS: "1"
       # MCP_TOKEN: "change-me"   # 打开后 MCP 与 /api 需要 Bearer

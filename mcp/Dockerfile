@@ -23,9 +23,11 @@ RUN if [ -n "$APT_MIRROR" ]; then \
     fi
 
 # Xvfb / VNC / noVNC / 窗口管理器 / 中文字体 / Chromium 运行库
+# VNC 用 TigerVNC 的 x0vncserver（挂在 Xvfb 上）：bookworm 的 x11vnc 0.9.16-9 +
+# libvncserver 0.9.14 在本镜像里客户端一连上就死循环、不发 RFB 握手，实时画面不可用。
 RUN apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 update \
     && apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 install -y --no-install-recommends \
-      xvfb x11vnc novnc websockify openbox \
+      xvfb tigervnc-scraping-server tigervnc-common novnc websockify openbox \
       ca-certificates curl procps tini \
       fonts-liberation fonts-noto-cjk fonts-dejavu-core \
       libnss3 libatk1.0-0 libatk-bridge2.0-0 libcups2 libdrm2 libxkbcommon0 \
@@ -43,6 +45,7 @@ RUN npm install --omit=dev --no-audit --no-fund --registry="$NPM_REGISTRY" \
 
 # 与 package.json 里的 playwright 版本严格匹配的 Chromium
 RUN npx playwright install chromium \
+    && apt-get update \
     && npx playwright install-deps chromium \
     && rm -rf /var/lib/apt/lists/*
 
