@@ -228,6 +228,7 @@ trace 含页面 DOM 快照，可能有敏感信息。
 | `VIEWPORT_W` / `VIEWPORT_H` | `1440` / `900` | 虚拟屏幕尺寸 |
 | `DISPLAY_BASE` / `VNC_PORT_BASE` / `VIEW_PORT_BASE` / `CDP_PORT_BASE` | `101` / `5901` / `6081` / `9223` | 槽位端口基数 |
 | `RECORD_VIDEO` / `RECORD_TRACE` | `1` / `1` | 是否录制 |
+| `FREEZE_ANIMATIONS` | `1` | 1 = 页面加载后暂停所有 `iterations: Infinity` 的动画（转圈、流光背景）。无 GPU 容器里这类整屏动画是 CPU 头号大户；一次性入场动画不受影响，`0` 关闭 |
 | `ARTIFACTS_KEEP` | `20` | 归档保留份数（compose 设置；代码默认 50） |
 | `MCP_TOKEN` | 空 | 设置后 MCP 与 `/api` 需要 Bearer |
 | `VNC_ENABLED` / `VNC_LISTEN_HOST` | `1` / `127.0.0.1` | 实时画面开关与监听地址 |
@@ -238,8 +239,11 @@ trace 含页面 DOM 快照，可能有敏感信息。
 ## 九、资源与安全
 
 - 容器限额：`cpus: 6`、`mem_limit: 12g`、`pids_limit: 1024`、`shm_size: 1gb`；
+- **CPU 大头通常是页面自己**：容器里没有 GPU，Chromium 走 SwiftShader 软件光栅化。一个全屏「旋转渐变/流光」的无限动画就能把 GPU 进程打到 300%+，同时让 VNC 编码与 25fps 录像每帧都有变化可推，三份开销叠起来轻松 400%~600%（实测一个 KiAgentS 页面：GPU 进程 309% + x0vncserver/x11vnc ~90% + ffmpeg ~48%）。`FREEZE_ANIMATIONS=1`（默认）会在页面加载后暂停无限循环动画，同一页面 CPU 从 574% 降到 ~100%，画面内容不受影响；
+- 还想再省：`RECORD_VIDEO=0` 关录像、`VIEWPORT_W/H` 调小分辨率、compose 里 `cpus:` 限核；
+- 排查单会话异常耗 CPU：`docker exec browser-pods ps -eo pid,pcpu,args --sort=-pcpu | head`，再决定是会话该关，还是这个页面本身太重；
 - 空载 ~120MB；单个会话 ~300~600MB，6 个会话约 2~3GB；
-- 默认只监听 `127.0.0.1`：控制面、noVNC、x11vnc 全部只在本机可达；
+- 默认只监听 `127.0.0.1`：控制面、noVNC、x0vncserver 全部只在本机可达；
 - 要给局域网看：`LISTEN_HOST=0.0.0.0`、`VNC_LISTEN_HOST=0.0.0.0`、`PUBLIC_HOST=<机器 IP>`，并**务必**设 `MCP_TOKEN`；
 - 容器以宿主 uid 运行，`data/` 下的 profile 不会变成 root 所有。
 - **TLS 证书默认校验**：自签/内网站点会被拦下。确认信任时用 `browser_open({ ignore_cert_errors: true })` 或服务端 `IGNORE_CERT_ERRORS=1` 显式跳过；跳过只影响该会话的浏览器进程，期间不防中间人，**不要对公网未知站点开启**。证书错误会返回可操作提示，不会静默失败。
@@ -257,7 +261,7 @@ trace 含页面 DOM 快照，可能有敏感信息。
 | 工具都列出来但调用失败 | 容器没跑：`cd browser-pods && docker compose up -d` |
 | 自签/内网 HTTPS 报 `ERR_CERT_AUTHORITY_INVALID` | 默认校验证书。确认信任后 `browser_open({ ignore_cert_errors: true })` 重开一个会话（已开的会话不会变更） |
 | toolbox 里改了配置不生效 | 保存会触发重载；仍不行就重启 `dsh web` |
-| noVNC 打开黑屏 | 会话已关或 Chromium 挂了；看板状态会显示 `closed` / `error` |
+| noVNC 打开黑屏 | 会话已关或 Chromium 挂了（看板状态 `closed` / `error`）；另外 2026-12 之前的镜像用 x11vnc，客户端一连上就死循环、画面永远不出来，现已换成 TigerVNC 的 x0vncserver |
 | 看板缩略图不刷新 | 会话未就绪或页面在加载；点「刷新截图」 |
 
 ---
@@ -271,7 +275,7 @@ browser-pods/
 ├── package.json
 ├── src/
 │   ├── server.mjs          # 控制面：看板 / REST / MCP / 审计
-│   ├── pods.mjs            # 会话生命周期：Xvfb + Chromium + x11vnc + noVNC + 录制
+│   ├── pods.mjs            # 会话生命周期：Xvfb + Chromium + x0vncserver + noVNC + 录制
 │   ├── mcp.mjs             # 16 个 MCP 工具
 │   └── dashboard.html      # 看板
 ├── scripts/

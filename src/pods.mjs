@@ -34,6 +34,9 @@ export const config = {
   driverTools: env('MCP_DRIVER_TOOLS', '0') === '1',
   recordVideo: env('RECORD_VIDEO', '1') === '1',
   recordTrace: env('RECORD_TRACE', '1') === '1',
+  // 冻结无限循环动画（转圈/流光背景）。容器里没 GPU，这类整屏动画是 CPU 头号大户；
+  // 只暂停 iterations === Infinity 的动画，一次性入场动画不受影响。0 = 关闭。
+  freezeAnimations: env('FREEZE_ANIMATIONS', '1') === '1',
   artifactsKeep: Number(env('ARTIFACTS_KEEP', '50')),
   maxEvents: 200,
   maxConsole: 300,
@@ -146,8 +149,41 @@ async function stopProc(cp, name) {
   return name;
 }
 
+/**
+ * 暂停「无限循环」动画的脚本。
+ * 只碰 iterations === Infinity 的动画：转圈、流光背景这类东西在无 GPU 的容器里
+ * 由 SwiftShader 软件光栅化，整屏动画能把 GPU 进程打到 300%+，还会让录像/VNC
+ * 每帧都有变化可推（CPU 再翻一倍）。一次性入场动画可能决定内容是否可见，不动。
+ */
+const FREEZE_INFINITE_ANIMATIONS = `(() => {
+  try {
+    const list = document.getAnimations ? document.getAnimations() : [];
+    let paused = 0;
+    for (const a of list) {
+      let infinite = false;
+      try { infinite = a.effect && a.effect.getTiming().iterations === Infinity; } catch {}
+      if (infinite && a.playState !== 'paused') {
+        try { a.pause(); paused++; } catch {}
+      }
+    }
+    return paused;
+  } catch { return 0; }
+})()`;
+
+function calmAnimations(page) {
+  if (!config.freezeAnimations) return;
+  const run = () => page.evaluate(FREEZE_INFINITE_ANIMATIONS).catch(() => {});
+  page.on('domcontentloaded', run);
+  page.on('load', () => {
+    run();
+    // 有些界面在首屏之后才挂出转圈动画，补一刀
+    setTimeout(run, 1500).unref?.();
+  });
+}
+
 function bindPageEvents(pod, page) {
   pod.activePage = page;
+  calmAnimations(page);
   page.on('console', (m) => {
     pushCapped(
       pod.consoleLogs,
@@ -294,19 +330,17 @@ export async function createPod({ label = null, owner = null, profileKey = null,
     await waitForFile(`/tmp/.X11-unix/X${displayNum}`, 10_000);
 
     if (config.vncEnabled) {
-      pod.procs.x11vnc = spawnProc('x11vnc', 'x11vnc', [
+      // TigerVNC 的 x0vncserver：挂在已有 Xvfb 上的 VNC 服务。
+      // 不用 x11vnc：Debian bookworm 的 x11vnc 0.9.16-9 + libvncserver 0.9.14 在本镜像里
+      // 一旦有客户端连上就死循环（100% CPU、从不发 RFB 握手），实时画面永远黑屏。
+      pod.procs.vnc = spawnProc('x0vncserver', 'x0vncserver', [
         '-display', display,
         '-rfbport', String(vncPort),
-        '-localhost',
-        '-nopw',
-        '-forever',
-        '-shared',
-        '-quiet',
-        '-noxdamage',
-        '-nolookup',
-        '-cursor', 'arrow',
+        '-SecurityTypes', 'None',
+        '-localhost=1',
+        '-AlwaysShared',
       ]);
-      await waitForPort(vncPort, 10_000).catch((e) => log(`x11vnc 未就绪: ${e.message}（不影响操作，只影响实时画面）`));
+      await waitForPort(vncPort, 10_000).catch((e) => log(`x0vncserver 未就绪: ${e.message}（不影响操作，只影响实时画面）`));
 
       // websockify 没有 --listen-host，监听地址要写成 host:port 的形式
       const wsArgs = (listenHost) => [
@@ -454,7 +488,7 @@ export async function destroyPod(pod, reason = 'closed') {
   await finalizeArtifacts(pod, reason);
   await stopProc(pod.procs.wm);
   await stopProc(pod.procs.websockify);
-  await stopProc(pod.procs.x11vnc);
+  await stopProc(pod.procs.vnc);
   await stopProc(pod.procs.xvfb);
   pods.delete(pod.id);
   slotOwner.delete(pod.slot);
