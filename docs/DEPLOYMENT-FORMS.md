@@ -3,7 +3,7 @@
 Status: **implemented (unreleased), form C1 phases 1–2** — 2026-11-21. Forms A and B are unchanged;
 form C is now available through `DSH_BROWSER_ENGINE=pod|auto`: the plugin creates a pod through the
 browser-pods REST API and drives it over CDP. `browser(open, cdp_url)` attach mode also works
-standalone. Phases 3–4 (UX polish, CI compose e2e) remain open.
+standalone. The optional Docker CI job also runs Compose smoke, interaction and plugin tests.
 
 The same browser capability can be delivered in three ways. They differ in **who owns the
 browser** and in **what the model sees**.
@@ -11,8 +11,11 @@ browser** and in **what the model sees**.
 | Form | What is installed | Model-visible tools | Browser runs in |
 |---|---|---|---|
 | **A. Plugin only** | `dsh-browser-use` (DSH plugin) | `browser` (1 facade tool; the 6 granular `browser_*` tools behind the advanced switch) | Local Edge/Chrome on the DSH host |
-| **B. MCP only** | `browser-pods` (MCP server) | `mcp__browser-pods__*` (16 tools) | Container pod (Xvfb + Chromium) |
+| **B. MCP only** | `browser-pods` (MCP server) | `mcp__browser-pods__*` (18 tools) | Native Chrome or a container pod (Xvfb + Chromium) |
 | **C. Plugin + pods, integrated** | Both; engine configured in the Browser tab (`engine.json`) or env | Same as A — the model never sees MCP tools | Local *or* pod, chosen per session |
+
+For forms B and C on macOS, see [native Chrome setup](../mcp/README.en.md#native-chrome-on-macos).
+Native mode has no virtual desktop, container isolation or noVNC. Recording is off by default.
 
 A and B work today. C is the interesting one: it gives the model **one browser object** while
 letting the operator choose isolation, live view and recording without changing the tool surface.
@@ -97,7 +100,7 @@ require host changes. The plugin deliberately does not claim that seam today.
 | 1 | Plugin: `browser_open({ cdp_url })` attach mode, `browser_session` reports `mode: attached`, close only detaches | integration: attach to a Chromium started by the test, observe/act, detach leaves it running |
 | 2 | Plugin: pod control client + engine config + refusal codes + status fields | unit: fake pod HTTP server (201/401/409); integration: fake pod that returns a real CDP endpoint |
 | 3 | Docs + UX: README "choose a form", `browser_session` shows `pod_id` / `live_view_url` | docs links, manual smoke |
-| 4 (optional) | CI e2e job: `docker compose up` pods + plugin attach | compose + one test |
+| 4 (optional) | Compose on main pushes | `scripts/smoke.mjs`, `scripts/interact-test.mjs`, `tests/pod.live.test.mjs` |
 
 Phase 1 is useful on its own: it also lets the plugin drive any externally started Chrome
 (`--remote-debugging-port=9222`), which several users have asked for.

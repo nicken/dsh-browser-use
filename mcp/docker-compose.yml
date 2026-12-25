@@ -8,10 +8,11 @@ services:
     network_mode: host
     restart: unless-stopped
     # 以宿主机当前用户运行，profile 文件不会变成 root 所有
-    user: "1000:1000"
+    user: "${PODS_UID:-1000}:${PODS_GID:-1000}"
     shm_size: "1gb"
-    cpus: 6
-    mem_limit: 12g
+    cpus: "${PODS_CPUS:-6}"
+    mem_limit: "${PODS_MEMORY:-12g}"
+    stop_grace_period: 45s
     pids_limit: 1024
     volumes:
       - ./data:/data
@@ -19,8 +20,8 @@ services:
       LISTEN_HOST: 127.0.0.1      # 控制面只监听本机；要局域网访问改成 0.0.0.0 并设 MCP_TOKEN
       LISTEN_PORT: "8787"
       PUBLIC_HOST: 127.0.0.1      # 生成 noVNC 链接用的主机名，远程看时改成机器局域网 IP
-      PODS_MAX: "6"
-      POD_IDLE_TTL_MIN: "60"  # 空闲回收（防孤儿），0 = 关闭
+      PODS_MAX: "${PODS_MAX:-6}"
+      POD_IDLE_TTL_MIN: "${POD_IDLE_TTL_MIN:-60}"  # 空闲回收（防孤儿），0 = 关闭
       VIEWPORT_W: "1440"
       VIEWPORT_H: "900"
       DISPLAY_BASE: "101"
@@ -35,4 +36,4 @@ services:
       # 冻结无限循环动画（转圈/流光背景）：无 GPU 容器里这类整屏动画能把 CPU 打到 400%+；
       # 只暂停 iterations=Infinity 的动画，一次性入场动画不受影响。0 = 关闭
       FREEZE_ANIMATIONS: "1"
-      # MCP_TOKEN: "change-me"   # 打开后 MCP 与 /api 需要 Bearer
+      MCP_TOKEN: "${MCP_TOKEN:-}"   # 设置后除健康检查外都需要 Bearer

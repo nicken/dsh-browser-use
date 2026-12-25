@@ -12,7 +12,7 @@ the MCP server is a plain Node ESM service that runs from source (or from the Do
 | DSH with a `web` profile | plugin development | Plugin bundles are installed into a profile |
 | Node.js >= 22 | repository tooling, MCP server, tests | `package.json` `engines.node` |
 | npm | installing test-only Playwright and the MCP dependencies | |
-| Microsoft Edge or Google Chrome | running the plugin | Linux/macOS: point `DSH_BROWSER_PATH` at the executable |
+| Microsoft Edge or Google Chrome | running the plugin | Use `DSH_BROWSER_PATH` for nonstandard installations |
 | Xvfb / a display | plugin integration tests, MCP server | `xvfb-run` on headless Linux |
 | Docker (Linux host) | browser-pods | Xvfb, x11vnc, noVNC and Chromium run in the image |
 
@@ -36,7 +36,7 @@ the MCP server is a plain Node ESM service that runs from source (or from the Do
 ├── mcp/                        # browser-pods — git subtree from the standalone repo
 │   ├── src/server.mjs          # Control plane: dashboard, REST, MCP, audit
 │   ├── src/pods.mjs            # Pod lifecycle: Xvfb + Chromium + x11vnc + noVNC + recording
-│   ├── src/mcp.mjs             # The 16 MCP tools
+│   ├── src/mcp.mjs             # The 18 MCP tools
 │   ├── src/dashboard.html      # Dashboard
 │   ├── scripts/                # smoke, interaction test, lifecycle CLI, scaling
 │   ├── tests/                  # config unit test + certificate integration test
@@ -94,7 +94,7 @@ In tests, the fake host writes the same file (see `tests/harness.mjs`).
 | Variable | Purpose |
 |---|---|
 | `DSH_HOME` | Base directory for plugin state (default `~/.dsh`) |
-| `DSH_BROWSER_PATH` | Explicit browser executable; required outside the standard Windows install locations |
+| `DSH_BROWSER_PATH` | Overrides automatic detection on Windows, macOS and Linux |
 | `DSH_BROWSER_NO_SANDBOX` | `1` adds `--no-sandbox --disable-setuid-sandbox --disable-dev-shm-usage`; only for containers/CI where Chromium's sandbox cannot start |
 
 State written at runtime: `browser-use/profiles/<sessionId>/`, `browser-use/policy.json`,
@@ -125,7 +125,7 @@ xvfb-run -a npm test                     # unit + real Chromium
 ```
 
 On Linux, the integration test needs a display (`DISPLAY`); it skips itself otherwise. It resolves
-the browser from `DSH_BROWSER_PATH`, then `PLAYWRIGHT_CHROMIUM_PATH`, then Playwright's own
+the browser from `DSH_BROWSER_PATH`, then Playwright's own
 `chromium.executablePath()`. In a container whose kernel disallows unprivileged user namespaces, set
 `DSH_BROWSER_NO_SANDBOX=1`.
 
@@ -193,8 +193,8 @@ Every knob is an environment variable read once at module load (`mcp/src/pods.mj
 `VIEW_PORT_BASE`/`CDP_PORT_BASE` (to avoid collisions with another local instance), `VNC_ENABLED`,
 `RECORD_VIDEO`/`RECORD_TRACE`, `IGNORE_CERT_ERRORS` and `MCP_DRIVER_TOOLS`.
 
-`MCP_DRIVER_TOOLS` is `0` by default in code (supply-only, 5 tools); `docker-compose.yml` sets it
-to `1` (16 tools). Keep both configurations working when changing tool registration.
+`MCP_DRIVER_TOOLS` defaults to `0` for standalone Xvfb (5 tools). Native mode and Compose
+use `1` (18 tools). Keep both configurations working when changing tool registration.
 
 ---
 

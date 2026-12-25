@@ -91,7 +91,7 @@ async function startExternalChromium(executable) {
             } catch {
               /* ignore */
             }
-            rmSync(profile, { recursive: true, force: true });
+            rmSync(profile, { recursive: true, force: true, maxRetries: 5 });
           },
         };
       }
@@ -282,13 +282,15 @@ test('pod 引擎：复用已有实例（不重复建 pod），关闭时 DELETE �
     process.env.DSH_BROWSER_POD_URL = `http://127.0.0.1:${fake.server.address().port}`;
     process.env.DSH_BROWSER_PATH = executable;
 
-    const first = await h.call('browser', { action: 'open', url: `${base}/` });
+    const [first, second] = await Promise.all([
+      h.call('browser', { action: 'open', url: `${base}/` }),
+      h.call('browser', { action: 'open', url: `${base}/page2` }),
+    ]);
     assert.equal(first.ok, true, JSON.stringify(first));
     assert.equal(first.mode, 'pod');
     assert.equal(first.pod?.id, 'pod-test-1');
     assert.equal(fake.calls.created, 1);
 
-    const second = await h.call('browser', { action: 'open', url: `${base}/page2` });
     assert.equal(second.ok, true, JSON.stringify(second));
     assert.equal(fake.calls.created, 1, 'repeated open must reuse the existing pod');
 
@@ -296,6 +298,8 @@ test('pod 引擎：复用已有实例（不重复建 pod），关闭时 DELETE �
     assert.equal(status.mode, 'attached');
     assert.equal(status.pod?.id, 'pod-test-1');
 
+    // A settings change must not redirect DELETE to another instance.
+    process.env.DSH_BROWSER_POD_URL = 'http://127.0.0.1:1';
     const closed = await h.call('browser', { action: 'session', op: 'close' });
     assert.equal(closed.ok, true);
     assert.equal(fake.calls.deleted, 1, 'closing the session must DELETE the pod');
@@ -387,8 +391,9 @@ test('已有本地浏览器时 attach 另一个 CDP 会被拒绝而不是静默�
     assert.equal(conflict.ok, false);
     assert.equal(conflict.code, 'browser_already_open');
   } finally {
+    await h.call('browser', { action: 'session', op: 'close' });
+    await new Promise((resolve) => pages.close(resolve));
     process.env = saved;
     h.cleanup();
-    await new Promise((resolve) => pages.close(resolve));
   }
 });

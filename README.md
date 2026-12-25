@@ -8,11 +8,11 @@ This repository ships two independent pieces that solve the same problem at diff
 
 | | **DSH plugin** (repository root) | **browser-pods MCP server** (`mcp/`) |
 |---|---|---|
-| Runs | Inside the DSH host, next to the user | In a container (Xvfb + Chromium + noVNC) |
-| Browser | The user's real Edge or Chrome, isolated per-session profile | Chromium in a sandboxed virtual desktop |
+| Runs | Inside the DSH host, next to the user | Native Node.js or a container |
+| Browser | The user's real Edge or Chrome, isolated per-session profile | Local Chrome or container Chromium |
 | Strength | Low-token observation, deterministic safety layer, approvals, zero dependencies | Isolation, live view, video/trace replay, many concurrent sessions, any MCP client |
 | Transport | DSH tools + same-origin Web routes | MCP over streamable HTTP |
-| Cost | Nothing extra to run | Docker and CPU/memory |
+| Cost | Nothing extra to run | Node.js and on-demand Chrome, or Docker |
 
 Use the **plugin** when the browser can be trusted and the agent needs to be cheap and precise.
 Use a **pod** when the browser cannot be trusted, must be watched by a human, or must be replayable
@@ -86,7 +86,7 @@ control-plane URL, token, profile, TTL). Settings saved here land in
 - **Explicit certificate override.** TLS certificates are validated by default; a self-signed or
   internal HTTPS site can be trusted per session with `browser_open({ ignore_cert_errors: true })`,
   or for new sessions by default with `IGNORE_CERT_ERRORS=1`.
-- **Supply-only or all-in-one.** With `MCP_DRIVER_TOOLS=1` the server exposes 16 tools (lifecycle +
+- **Supply-only or all-in-one.** With `MCP_DRIVER_TOOLS=1` the server exposes 18 tools (lifecycle +
   driving). With `0` it exposes only the 5 supply/observation tools and you drive pages through any
   CDP client. `docker compose` sets `1`.
 - **Any MCP client.** One stateless streamable-HTTP endpoint at `http://127.0.0.1:8787/mcp` works
@@ -103,13 +103,14 @@ The two halves have different prerequisites, and you do not need both.
 | Form | Install on the host | Not needed |
 |---|---|---|
 | **Plugin only** (local browser) | DSH (tested with `0.2.2-rc.5`, `web` profile) and Microsoft Edge or Google Chrome | Docker, Playwright, `npm install` — the plugin has no runtime npm dependencies and runs on the Node that ships with DSH |
-| **MCP only** (browser pods) | Docker Engine 24+ with Compose v2 on a Linux host; ~2 GB disk and ~1–2 GB RAM per concurrent pod | Xvfb, Chromium, noVNC, Node/Playwright — everything is inside the image; no host browser required |
+| **Native MCP** | macOS, Node.js 22+, Google Chrome. Run `cd mcp && npm ci && npm run native:up`. See [native setup and live page control](mcp/README.en.md#native-chrome-on-macos). | Docker, Xvfb, VNC |
+| **Container MCP** (browser pods) | Docker Engine 24+ with Compose v2 on a Linux host; ~2 GB disk and ~1–2 GB RAM per concurrent pod | Xvfb, Chromium, noVNC, Node/Playwright — everything is inside the image; no host browser required |
 | **Both, integrated** | Both of the above | Form C is implemented: pick `browser-pods 沙箱` in the Browser tab's **Execution engine** section, or set `DSH_BROWSER_ENGINE=pod`; see [docs/DEPLOYMENT-FORMS.md](docs/DEPLOYMENT-FORMS.md) |
 
 - **Node.js:** the repository declares `engines.node >= 22`; the plugin itself runs inside the DSH
   host. Tests use Playwright, installed on demand: `npm install --no-save playwright@1.62.1`.
-- **Plugin browser:** Edge or Chrome. Auto-detection covers the default Windows install paths; on
-  Linux/macOS or a non-standard install set `DSH_BROWSER_PATH=/path/to/chrome`. A desktop display
+- **Plugin browser:** Edge or Chrome. Auto-detection covers common Windows, macOS and Linux paths.
+  For a non-standard install set `DSH_BROWSER_PATH=/path/to/chrome`. A desktop display
   is required for the visible window — headless servers should use pods.
 - **MCP ports (loopback by default):** `8787` control/MCP, `5902+` VNC, `6082+` noVNC, `9223+` CDP.
   Set `MCP_TOKEN` before exposing the control plane beyond loopback.
@@ -120,10 +121,13 @@ Quick installs:
 # plugin only
 dsh plugin --profile web add github:nicken/dsh-browser-use
 
-# MCP only
-cd mcp && docker compose up -d --build
+# Container MCP
+cd mcp && mkdir -p data
+PODS_UID=$(id -u) PODS_GID=$(id -g) docker compose up -d --build
 curl -s http://127.0.0.1:8787/healthz
 ```
+
+For smaller hosts, see the [MCP resource and user settings](mcp/README.en.md).
 
 ---
 
@@ -159,11 +163,12 @@ browser_read    { "query": "pricing" }             # → matching paragraphs as 
 browser_session { "action": "close" }
 ```
 
-### 2. The browser-pods MCP server
+### 2. The browser-pods MCP server (Docker)
 
 ```bash
 cd mcp
-docker compose up -d --build     # first build can take 5–10 minutes
+mkdir -p data
+PODS_UID=$(id -u) PODS_GID=$(id -g) docker compose up -d --build     # first build can take 5–10 minutes
 curl -s http://127.0.0.1:8787/healthz
 ```
 
@@ -250,7 +255,7 @@ Behaviour worth knowing:
   from the status chip or the Browser tab. `pause` blocks opening, observing, acting and reading.
 - `reset` is accepted and behaves like `close`: the next `browser_open` starts a fresh browser.
 
-### browser-pods MCP tools (16 with driver tools enabled)
+### browser-pods MCP tools (18 with driver tools enabled)
 
 Lifecycle and observation (`MCP_DRIVER_TOOLS=0` keeps only these 5):
 
@@ -269,10 +274,12 @@ Page driving (`MCP_DRIVER_TOOLS=1`, the `docker compose` default):
 | `browser_navigate` | Go to a URL and wait for load | `session_id`, `url`, `wait_until`, `timeout_ms` |
 | `browser_snapshot` | Accessibility-tree YAML, cheaper than a screenshot for locating elements | `session_id`, `selector` |
 | `browser_click` | Click by selector, role+name or text | `session_id`, `selector`, `role`, `name`, `text`, `index`, `button` |
+| `browser_upload` | Select staged files or supplied content | `session_id`, `selector` or `ref`, `files`, `chooser` |
+| `browser_download` | Click once and archive the file with its size and SHA-256 | `session_id`, `selector` or `ref`, `timeout_ms` |
 | `browser_type` | Clear and type text, optionally submit with Enter | `session_id`, `selector`, `role`, `name`, `text_value`, `index`, `submit` |
 | `browser_press` | Press a key or chord | `session_id`, `key` |
 | `browser_eval` | Evaluate a JavaScript expression in the page | `session_id`, `expression` |
-| `browser_wait` | Wait for milliseconds or for an element state | `session_id`, `ms`, `selector`, `state` |
+| `browser_wait` | Wait for milliseconds or for an element state or text | `session_id`, `ms`, `selector`, `state`, `text`, `timeout_ms`, `observe` |
 | `browser_text` | Plain text of the page or an element | `session_id`, `selector`, `max_chars` |
 | `browser_screenshot` | PNG screenshot (inline image result) | `session_id`, `full_page`, `selector` |
 | `browser_console` | Console output and uncaught page errors | `session_id`, `limit` |
@@ -342,7 +349,7 @@ Environment variables read by the plugin:
 | Variable | Default | Meaning |
 |---|---|---|
 | `DSH_HOME` | `~/.dsh` | Base directory for all plugin state |
-| `DSH_BROWSER_PATH` | — | Explicit browser executable (needed outside standard Windows install locations) |
+| `DSH_BROWSER_PATH` | — | Explicit browser executable, overriding automatic detection |
 | `DSH_BROWSER_NO_SANDBOX` | unset | `1` adds `--no-sandbox --disable-setuid-sandbox --disable-dev-shm-usage`; only for containers/CI where Chromium's sandbox cannot start. See [docs/SECURITY.md](docs/SECURITY.md) |
 
 ### browser-pods
@@ -383,7 +390,7 @@ no password authentication, so never publish its port.
   tight when browsing untrusted content.
 - The plugin pool is global (3 live browsers across conversations) and reclamation is time-based
   (15 minutes idle).
-- Plugin browser auto-detection targets Windows install locations; elsewhere set
+- For browsers installed outside standard system paths, set
   `DSH_BROWSER_PATH`. No `browser_eval`-style JavaScript execution tool by design.
 - Pod integration is opt-in through environment variables (`DSH_BROWSER_ENGINE`, `DSH_BROWSER_POD_*`);
   the plugin never talks MCP itself. Remote pods need `DSH_BROWSER_POD_URL` to point at the pod host and

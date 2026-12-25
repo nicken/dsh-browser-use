@@ -8,18 +8,18 @@
 
 | | **DSH 插件**（仓库根目录） | **browser-pods MCP 服务器**（`mcp/`） |
 |---|---|---|
-| 运行位置 | DSH 宿主内，紧挨用户 | 容器内（Xvfb + Chromium + noVNC） |
-| 浏览器 | 用户本机真实的 Edge / Chrome，按会话隔离 profile | 沙箱虚拟桌面里的 Chromium |
+| 运行位置 | DSH 宿主内，紧挨用户 | 本机 Node.js 或 Docker |
+| 浏览器 | 用户本机真实的 Edge / Chrome，按会话隔离 profile | 本机 Chrome 或容器里的 Chromium |
 | 优势 | 省 token 的观察、确定性安全层、审批、零依赖 | 隔离、实时画面、录像/trace 复盘、多会话并发、任意 MCP 客户端 |
 | 传输 | DSH 工具 + 同源 Web 路由 | MCP streamable HTTP |
-| 成本 | 不需要额外服务 | 需要 Docker 与 CPU/内存 |
+| 成本 | 不需要额外服务 | 原生模式按需启动 Chrome，容器模式需要 Docker |
 
 **插件**适合浏览器可信、agent 需要便宜且精确操作的场景；**pod** 适合页面不可信、需要人盯着、
 或者事后必须能复盘（录像 + trace）的场景。两者的定位与组合方式见
 [docs/POSITIONING.md](docs/POSITIONING.md)（英文）。
 
-> 插件目前还**不能**接管 pod 的 `cdp_url`：`browser_open({ cdp_url })` 是演进方向。
-> 现阶段 pod 里的页面由 pod 自带的 MCP 驱动工具操作。
+> macOS 免 Docker 启动 MCP 可执行 `cd mcp && npm ci && npm run native:up`。详见 [原生模式](mcp/README.md#macos-原生模式) 和 [实时观看与人工接管](mcp/README.md#实时观看与人工接管)。做[内部系统验证](mcp/README.md#内部系统验证)时，可用 `browser_open({ site_url })` 复用登录，收到接管提示后等待人工交还并重新观察。
+> 插件也能通过 `DSH_BROWSER_ENGINE=pod` 连接该服务，或用 `browser_open({ cdp_url })` 接管现有会话。
 
 ---
 
@@ -74,7 +74,7 @@
 - **显式证书覆盖。** 默认校验证书；自签/内网 HTTPS 站点可以按会话用
   `browser_open({ ignore_cert_errors: true })` 显式信任，或用 `IGNORE_CERT_ERRORS=1` 让新会话
   默认忽略。
-- **纯供应或一体化。** `MCP_DRIVER_TOOLS=1` 暴露 16 个工具（生命周期 + 页面驱动）；设为 `0`
+- **纯供应或一体化。** `MCP_DRIVER_TOOLS=1` 暴露 18 个工具（生命周期 + 页面驱动）；设为 `0`
   只暴露 5 个供应/观察工具，页面交给任意 CDP 客户端驱动。`docker compose` 里设为 `1`。
 - **任意 MCP 客户端。** 一个无状态 streamable-HTTP 端点
   `http://127.0.0.1:8787/mcp`，DSH、Claude Code 或任何支持 MCP 的 agent 都能接。
@@ -90,13 +90,13 @@
 | 形态 | 宿主机需要 | 不需要 |
 |---|---|---|
 | **只装插件**（本机浏览器） | DSH（实测 `0.2.2-rc.5`，`web` profile）+ Microsoft Edge 或 Google Chrome | Docker、Playwright、`npm install`——插件没有运行时 npm 依赖，跑在 DSH 自带的 Node 上 |
-| **只装 MCP**（浏览器 pods） | Linux 宿主机上的 Docker Engine 24+（含 Compose v2）；每并发 pod 约 1–2 GB 内存、镜像约 2 GB 磁盘 | Xvfb、Chromium、noVNC、Node/Playwright——全部在镜像里，宿主机不需要装浏览器 |
+| **原生 MCP** | macOS、Node.js 22+、Google Chrome 和 `npm ci` | Docker、Xvfb、VNC |
+| **容器 MCP**（浏览器 pods） | Linux 宿主机上的 Docker Engine 24+（含 Compose v2）；每并发 pod 约 1–2 GB 内存、镜像约 2 GB 磁盘 | Xvfb、Chromium、noVNC、Node/Playwright——全部在镜像里，宿主机不需要装浏览器 |
 | **两者整合** | 以上两者；插件配置 pod 端点 | 形态 C 已实现：在「浏览器」tab 的**执行引擎**里选 `browser-pods 沙箱`，或设置 `DSH_BROWSER_ENGINE=pod`；见 [docs/DEPLOYMENT-FORMS.md](docs/DEPLOYMENT-FORMS.md) |
 
 - **Node.js：** 仓库声明 `engines.node >= 22`；插件本身运行在 DSH 宿主内。测试用 Playwright，
   按需安装：`npm install --no-save playwright@1.62.1`。
-- **插件浏览器：** Edge 或 Chrome。自动探测覆盖 Windows 默认安装路径；Linux/macOS 或非标准安装
-  请设置 `DSH_BROWSER_PATH=/path/to/chrome`。可见窗口需要桌面显示环境——无头服务器请用 pods。
+- **插件浏览器：** Edge 或 Chrome。自动探测覆盖 Windows、macOS 和 Linux 常见安装路径。非标准安装请设置 `DSH_BROWSER_PATH=/path/to/chrome`。可见窗口需要桌面显示环境——无头服务器请用 pods。
 - **MCP 端口（默认仅回环）：** `8787` 控制面/MCP、`5902+` VNC、`6082+` noVNC、`9223+` CDP。
   控制面要暴露到本机之外前，先设置 `MCP_TOKEN`。
 
@@ -106,10 +106,13 @@
 # 只装插件
 dsh plugin --profile web add github:nicken/dsh-browser-use
 
-# 只装 MCP
-cd mcp && docker compose up -d --build
+# 容器 MCP
+cd mcp && mkdir -p data
+PODS_UID=$(id -u) PODS_GID=$(id -g) docker compose up -d --build
 curl -s http://127.0.0.1:8787/healthz
 ```
+
+资源与用户配置见 [MCP 启动说明](mcp/README.md)。
 
 ---
 
@@ -143,11 +146,12 @@ browser_read    { "query": "价格" }                # → 命中的段落（Mar
 browser_session { "action": "close" }
 ```
 
-### 2. browser-pods MCP 服务器
+### 2. browser-pods MCP 服务器（Docker 方式）
 
 ```bash
 cd mcp
-docker compose up -d --build     # 首次构建约 5–10 分钟
+mkdir -p data
+PODS_UID=$(id -u) PODS_GID=$(id -g) docker compose up -d --build     # 首次构建约 5–10 分钟
 curl -s http://127.0.0.1:8787/healthz
 ```
 
@@ -233,7 +237,7 @@ node scripts/interact-test.mjs   # 点击 / 输入 / eval / 快照 全链路
   恢复。`pause` 会阻断打开、观察、动作和读取。
 - `reset` 被接受，行为与 `close` 相同：下次 `browser_open` 会开一个全新的浏览器。
 
-### browser-pods MCP 工具（驱动工具开启时 16 个）
+### browser-pods MCP 工具（驱动工具开启时 18 个）
 
 生命周期与观察（`MCP_DRIVER_TOOLS=0` 时只保留这 5 个）：
 
@@ -252,10 +256,12 @@ node scripts/interact-test.mjs   # 点击 / 输入 / eval / 快照 全链路
 | `browser_navigate` | 跳转 URL 并等待加载 | `session_id`、`url`、`wait_until`、`timeout_ms` |
 | `browser_snapshot` | 无障碍树 YAML，比截图更省 token、更适合定位 | `session_id`、`selector` |
 | `browser_click` | 按 selector、role+name 或文本点击 | `session_id`、`selector`、`role`、`name`、`text`、`index`、`button` |
+| `browser_upload` | 选择暂存文件或传入内容，支持文件选择按钮 | `session_id`、`selector` / `ref`、`files`、`chooser` |
+| `browser_download` | 点击下载，返回归档位置、字节数和 SHA-256 | `session_id`、`selector` / `ref`、`timeout_ms` |
 | `browser_type` | 先清空再输入，可回车提交 | `session_id`、`selector`、`role`、`name`、`text_value`、`index`、`submit` |
 | `browser_press` | 发送按键或组合键 | `session_id`、`key` |
 | `browser_eval` | 在页面上下文执行 JS 表达式 | `session_id`、`expression` |
-| `browser_wait` | 等待毫秒数，或等待元素状态 | `session_id`、`ms`、`selector`、`state` |
+| `browser_wait` | 等待毫秒数，或等待元素状态或文本 | `session_id`、`ms`、`selector`、`state`、`text`、`timeout_ms`、`observe` |
 | `browser_text` | 页面或元素的纯文本 | `session_id`、`selector`、`max_chars` |
 | `browser_screenshot` | PNG 截图（内联图片结果） | `session_id`、`full_page`、`selector` |
 | `browser_console` | 控制台输出与未捕获页面错误 | `session_id`、`limit` |
@@ -323,7 +329,7 @@ pod 的 noVNC 画面；本地高风险动作会先高亮目标、截图，再等
 | 变量 | 默认 | 含义 |
 |---|---|---|
 | `DSH_HOME` | `~/.dsh` | 所有插件状态的根目录 |
-| `DSH_BROWSER_PATH` | — | 显式指定浏览器可执行文件（非 Windows 标准安装位置时需要） |
+| `DSH_BROWSER_PATH` | — | 显式指定浏览器可执行文件，优先于自动探测 |
 | `DSH_BROWSER_NO_SANDBOX` | 未设置 | 设为 `1` 时追加 `--no-sandbox --disable-setuid-sandbox --disable-dev-shm-usage`；只用于 Chromium 沙箱无法启动的容器/CI。见 [docs/SECURITY.md](docs/SECURITY.md) |
 
 ### browser-pods
@@ -358,7 +364,7 @@ pod 的 noVNC 画面；本地高风险动作会先高亮目标、截图，再等
 - 插件不是隔离边界：恶意页面仍可能对模型做提示注入；点击跳转也不像 `browser_open` 那样经过
   URL 准入。浏览不可信内容时请收紧审批策略与域名策略。
 - 插件实例池是全局的（跨会话最多 3 个浏览器），回收按时间（空闲 15 分钟）。
-- 插件的浏览器自动探测针对 Windows 安装位置；其他平台请设 `DSH_BROWSER_PATH`。按设计没有
+- 插件只探测常见安装路径。自定义安装位置请设 `DSH_BROWSER_PATH`。按设计没有
   `browser_eval` 式的任意 JS 执行工具。
 - 插件目前不能接管 pod 的 `cdp_url`（见 [docs/POSITIONING.md](docs/POSITIONING.md)）。
 - browser-pods 是单机部署（没有跨机调度），没有音频和 GPU 加速，noVNC 默认无认证。

@@ -3,8 +3,125 @@
 > 本目录是 [`dsh-browser-use`](../README.md) 仓库的一部分（通过 git subtree 合入，保留完整历史），
 > 也可以单独取用：把 `mcp/` 当作独立项目部署即可。英文摘要见 [`README.en.md`](README.en.md)。
 
-给 agent 用的**浏览器沙箱**。一个 MCP 端点负责全部事情：开浏览器、操作页面、关掉并归档录像。
-每个会话独占一个虚拟显示器 + 一个 Chromium，跑在容器里——窗口不会弹到你的屏幕上，也不会抢鼠标。
+一个 MCP 端点支持两种运行方式。Mac 上可以直接使用本机 Chrome。需要虚拟桌面、noVNC 接管或默认录像时，可以选择 Docker。
+
+## macOS 原生模式
+
+安装 Node.js 22 或更高版本和 Google Chrome。在仓库根目录执行以下命令。
+
+```bash
+cd mcp
+npm ci --no-audit --no-fund
+npm run native:up
+```
+
+- 后台任务仅在当前 macOS 登录会话运行。用 `npm run native:down` 停止，重新登录后可再执行 `npm run native:up`。日志在 `data/native/server.log`。
+- [看板](http://127.0.0.1:8787/) 提供实时画面、人工接管、截图和操作记录。[健康检查](http://127.0.0.1:8787/healthz) 中的 `runtime` 为 `native`。MCP 客户端使用 `http://127.0.0.1:8787/mcp`，默认开放 18 个工具。
+- 按需启动浏览器，默认无头，最多 3 个会话，空闲 15 分钟回收。每个会话使用独立配置目录。原生数据放在 `data/native/`，与容器历史分开。
+- 原生模式只监听本机，不提供 noVNC。没有容器隔离，适合可信的本地任务。录像和 Trace 默认关闭，保留会话元数据。无头模式支持在网页内接管。可见窗口模式会在本机显示独立 Chrome 窗口。
+- 两种运行方式默认共用 8787 和 CDP 端口。切换前请结束当前任务并停止原服务。容器使用 `docker compose stop browser-pods`，前台进程使用 Ctrl+C。
+
+在 `mcp/` 中，以下前台命令可任选一种。设置只对该进程生效。
+
+```bash
+npm run start:native
+NATIVE_HEADLESS=0 npm run start:native
+PODS_MAX=1 POD_IDLE_TTL_MIN=5 npm run start:native
+RECORD_TRACE=1 npm run start:native
+```
+
+验证可运行 `npm run test:native`。服务启动后执行 `npm run smoke` 需要三个空闲槽位，`node scripts/interact-test.mjs` 只需要一个。
+
+### 实时观看与人工接管
+
+1. 打开 [会话看板](http://127.0.0.1:8787/)，点击运行中会话的「打开实时画面」。没有任务时可用「体验实时接管」创建一个空闲 5 分钟后回收的演示会话。也可打开 `browser_view` 返回的 `live_view_url`。
+2. 默认只观看。画面按页面变化推送，最高约 12 帧/秒。多个观看窗口共享同一条 Chrome 采集流，所有观看页关闭或隐藏后停止采集。
+3. 点击「人工接管」。等当前工具操作完成、画面出现橙框后，点击目标区域进行输入。支持单击、双击、悬停、滚动、中文输入、粘贴和常用按键。只转发画面内的操作，不采集 Mac 桌面或全局按键。
+4. 完成后选择「交还给 Agent」。自动化客户端需要重新观察页面并发起下一步，期间被拒绝的动作不会自动重放。若接管窗口意外退出，暂停状态会保留到明确交还或会话超时。新窗口最多等待 20 秒后可重新接管。
+
+**使用范围** 仅适用于原生服务创建的浏览器页面。接管时本服务会拒绝新的 MCP 页面操作、关闭请求和本仓库 DSH 插件的托管 Pod 操作。直接连接 CDP 的第三方程序不受该机制约束。网页内自行运行的脚本仍会继续。浏览器地址栏、系统弹窗和文件选择器不在画面内。服务面向可信本机应用，避免在多个客户端间共享同一 CDP 连接。
+
+在默认本机服务启动后，可从 `mcp/` 执行 `DSH_LIVE_TEST=1 node --test tests/live-view.test.mjs ../tests/pod.live.test.mjs` 验证接管和插件联调。
+
+### 内部系统验证
+
+原生 MCP 的 Agent 使用已有工具即可完成一次验证。示例中的地址需要替换成测试系统入口。
+
+```js
+browser_open({ site_url: "https://qa.example.org", label: "订单回归" })
+browser_navigate({ session_id, url: "https://qa.example.org/orders" })
+// 返回 handoff 时先把 access.message 和 handoff.live_view_url 发给用户
+browser_wait({ session_id, until_resumed: true, ms: 20000 })
+// 仅在 resumed 为 true 后重新观察，根据当前页面继续
+browser_snapshot({ session_id })
+browser_close({ session_id })
+```
+
+- **复用登录**　`site_url` 只选配置目录，路径和参数不参与匹配。协议、主机、有效端口相同就复用，且同时只允许一个会话。一个任务使用一个入口站点，允许同一会话跳转到 SSO。这个选择不会限制跨站导航。多账号可改用 `profile`，不要同时传两者。省略两者就使用临时目录。
+- **保存范围**　Chrome 使用独立的 `data/native/sites/` 目录，不读取日常浏览器的登录。这里包含敏感站点数据，请勿共享或提交。会话 Cookie、过期令牌和服务端要求重新验证的登录无法保证跨重启保留。可在对应会话退出登录。设置 `KEEP_PROFILES=0` 会在关闭时删除本次使用的持久目录，包括命名目录。
+- **临时登录**　原生托管会话传 `site_url` 后，正常关闭时会在服务内存里暂存入口站点适用的非分区会话 Cookie，最多 16 个站点，每站最多 64 条，超出单站上限时整份跳过。首次缓存后一小时到期，反复开关不会延长这段时间。重启 MCP 会丢弃这份缓存。人工尚未交还、匿名会话、命名 `profile`、外部 CDP 和 `KEEP_PROFILES=0` 均不写入这份缓存。用 `restore_session:false` 可清除并跳过该站点的临时缓存，已有持久 Cookie 和 localStorage 仍由 Chrome 管理。验证未登录状态时请用匿名会话。
+- **恢复结果**　`browser_open` 的 `session_restore` 可为 `restored`、`empty`、`disabled` 或 `failed`。恢复成功仅表示临时 Cookie 已交给 Chrome。仍要导航到业务页，核对当前账号、角色和权限。登录失效时按接管提示处理。
+- **判断原因**　工具根据主文档响应和可见表单检查登录、扫码、验证码。401 或匹配的验证界面会暂停。403 提示核对权限与网络策略，429 报告限流和可用的 `retry_after`，5xx、证书、DNS、连接失败和导航超时分别提示。接口或资源错误可用 `browser_network` 查，单独的接口报错不暂停整页。结果只反映观察到的信号。
+- **通知和交还**　Agent 收到 `handoff` 后应马上把实时链接发给用户。看板也显示接管提示，可主动开启浏览器通知，需保持看板打开并允许通知。用户在实时页点「人工接管」，自行登录，看到业务页面后点「交还给 Agent」。无需在对话中提供密码或验证码。
+- **继续执行**　等待不占用操作队列，单次最多 30 秒。`resumed:false` 表示仍需等待，可再次等待或在用户确认后检查。交还时仍能识别登录表单会再次暂停。Agent 负责从当前页面继续，先核对前一步是否成功，避免重复提交。服务不保存任务计划，客户端退出后不会自行执行后续动作。
+- **特殊页面**　遇到自定义单点登录或嵌入式登录框，Agent 可用 `browser_view({ session_id, request_help: true })` 主动请求接管。若测试目标就是登录页，创建会话时用 `auto_handoff: false` 仅返回诊断。自动识别在本机 MCP 页面工具调用时执行，不监视桌面或独立 CDP 客户端。
+
+### 编号定位和增量快照
+
+```js
+browser_snapshot({ session_id })
+// 示例返回 textbox "单号" [ref=@e1] 和 button "查询" [ref=@e2]
+browser_type({ session_id, ref: "@e1", text_value: "A1001" })
+browser_click({ session_id, ref: "@e2", observe: true })
+browser_snapshot({ session_id, incremental: true })
+```
+
+- `ref` 使用最近一次快照给出的实际编号，同名按钮也可分别定位。换页、切换快照区域、人工接管或其他驱动接手后，请重新观察。编号失效时不会退回同名元素或按序号猜测。仍可使用原有的 selector、role、text 等参数。
+- `browser_snapshot` 默认返回全量，`incremental:true` 与同会话同一区域最近一次结果比较。`mode` 为 `full`、`delta` 或 `unchanged`。增量带 `base_id` 和新的 `snapshot_id`，用行号及减号、加号表示删除和新增。缺少基线、结果截断或差异过大时返回全量。服务只保留最近一份基线，最多 6 万个字符。
+- `browser_click`、`browser_type`、`browser_press` 可传 `observe:true`，直接在 `observation` 里返回页面变化。异步请求尚未完成时，先等目标元素出现再取增量。若只观察失败，请重新快照，避免重复执行已提交的操作。文本框的内联输入值已从快照中移除，其他页面文本和截图仍可能包含敏感信息。
+- 原生启动脚本使用 Node 的 `--optimize-for-size`。服务按需加载 MCP 和 Playwright，首个浏览器会有额外启动时间。空看板未开启通知时降低刷新频率，运行中的接管和会话回收逻辑保持不变。
+
+### 文件上传、下载与异步等待
+
+原生和 Docker 的托管会话开启驱动工具后可用，外接 CDP 不支持。两个工具遵守会话队列和人工接管状态。页面中的操作对象用 `ref` 或 `selector` 定位，也支持 `role`、`name`、`text` 和 `index`。
+
+```js
+// 首次进入前端资源较多的登录页，可用 browser_navigate({session_id, url, wait_until: 'load'})。
+// 打开上传弹窗后，等应用的文件类型规则就绪。以下用一个知识库页面的文案举例。
+await browser_wait({ session_id, text: '尚未选择文件' })
+const selected = await browser_upload({
+  session_id, selector: '#files', files: [{ name: '验收.txt', text: '青栀测试厅' }], observe: true
+})
+// 页面可能立即清空隐藏 input，检查已选条数或文件名，再按业务流程提交。
+await browser_wait({ session_id, text: '已选 1' })
+await browser_click({ session_id, role: 'button', name: '加入队列' })
+await browser_wait({
+  session_id, selector: 'tr:has-text("验收.txt")', text: '可用', timeout_ms: 60000, observe: true
+})
+// 直接调用下载工具。先手工点击会错过下载事件。
+const saved = await browser_download({ session_id, selector: 'tr:has-text("验收.txt") a[aria-label="下载"]' })
+console.log(saved.bytes, saved.sha256 === selected.files[0].sha256)
+```
+
+- **上传本地文件**　将文件复制到 `browser_open` 返回的 `upload_dir` 内，传 `files: [{name: "样例.docx"}]`。只允许当前会话目录的普通文件，拒绝路径和链接。Docker 目录位于容器内的挂载卷。小文件也可直接传 `{name, text}` 或 `{name, base64, mime_type}`，Base64 不加 data 前缀。最多 10 个文件，合计 16 MiB。若页面通过按钮动态打开选择器，用 `chooser: true` 和按钮编号。返回的 `selected` 只表示已选择，上传成功看页面反馈。会话关闭时清理暂存目录。
+- **下载**　单次点击捕获当前页的首个下载事件，适用于登录态、跨端口链接和 Blob。只打开预览页或弹出新标签时，先切到实际下载按钮。返回原名 `filename`、`bytes`、`sha256`、服务端绝对路径 `path` 和相对地址 `artifact`。用同一服务的认证方式 GET 该地址取回，关闭后也能从看板归档下载。随机 .bin 文件名避免覆盖，按需用原名另存。每会话最多 10 份，每份归档上限 64 MiB，浏览器下载完成后才检查大小。归档随 `ARTIFACTS_KEEP` 清理，敏感文件用完及时删除归档。
+- **异步页面**　用 `browser_wait` 按元素或文本等待，默认 30 秒，可传 `timeout_ms` 和 `observe:true`。用具体行或标题限定范围，避免侧栏或上传队列中的同名文本误报。下载的事件等待和传输各自使用 30 秒默认超时。超时后先检查页面与网络，避免重复提交。需要更小的取证范围时用 `browser_screenshot({session_id, selector: "main"})`。
+- **隐私**　快照及常用诊断信息会遮盖 URL 中的常见签名和令牌参数，点击仍使用页面上的原始链接。截图、正文、录像、trace、下载原件和显式 `browser_eval` 返回值仍可能包含敏感信息。表达式支持 Promise，等待最多 15 秒。
+
+### 同类工具参考
+
+| GitHub 项目 | 相关能力 | 本项目取舍 |
+| --- | --- | --- |
+| [Microsoft Playwright MCP](https://github.com/microsoft/playwright-mcp#user-profile) | 持久配置、隔离上下文和页面快照 | 保留临时会话，按入口站点选择可复用的配置 |
+| [Vercel agent-browser](https://github.com/vercel-labs/agent-browser) | 独立会话、命令行驱动和[实时看板](https://agent-browser.dev/dashboard) | 直接在本地看板提示接管，共用现有 MCP 进程 |
+| [Chrome DevTools MCP](https://github.com/ChromeDevTools/chrome-devtools-mcp) | 网络、性能和浏览器调试 | 日常验证只保留必要诊断，深度调试按需使用 |
+| [Browser Use](https://github.com/browser-use/browser-use) | 本地持久浏览器和云端会话 | 由现有 Agent 安排步骤，浏览器只负责页面操作和会话 |
+
+本机接管验收用例（2026-12-25，macOS，Chrome 159）　用模拟登录页让用户先在看板输入一字符，紧接着让 MCP 点击模拟提交按钮，以服务端收到的请求数判断是否独占。原生 MCP 拦住点击，agent-browser 0.45.1 的网页看板仍允许 MCP 提交。对审批等任务，切换工具前应复测接管期间零提交、交还后只提交一次，以及新会话未继承测试身份。
+
+## Docker 模式
+
+以下各节介绍容器部署。每个会话使用独立虚拟显示器和 Chromium。
 
 - **隔离**：每会话独立 `Xvfb` / profile / 进程 / 端口
 - **可看**：每个会话一个 noVNC 实时画面（可接管），外加一个总看板
@@ -48,14 +165,15 @@
 | 需要 | 版本/说明 |
 |---|---|
 | Linux 宿主机（或 Docker Desktop 的 Linux VM） | 推荐原生 Linux；macOS/Windows 走 Docker Desktop 也可以，但更慢 |
-| Docker Engine + Compose v2 | 24+；镜像基于 Debian，自带 Xvfb/x11vnc/noVNC/Chromium/Node，宿主机**不需要**预装浏览器 |
+| Docker Engine + Compose v2 | 24+；镜像基于 Debian，自带 Xvfb/TigerVNC/noVNC/Chromium/Node，宿主机**不需要**预装浏览器 |
 | 资源 | 镜像约 1.8 GB；每个并发 pod 约 300–600 MB 内存（`PODS_MAX=6` 时建议 ≥ 6 GB 可用） |
 | 端口（默认仅回环） | `8787` 控制面/MCP、`5902+` VNC、`6082+` noVNC、`9223+` CDP |
 | 可选 | `MCP_TOKEN`（远程访问时必须）、`data/` 卷（保留 profile）、`--build-arg APT_MIRROR/NPM_REGISTRY`（网络受限时） |
 
 ```bash
 cd mcp                           # 在本仓库根目录执行；独立使用时进入项目目录
-docker compose up -d --build     # 首次构建 5~10 分钟
+mkdir -p data
+PODS_UID=$(id -u) PODS_GID=$(id -g) docker compose up -d --build
 curl -s http://127.0.0.1:8787/healthz
 open http://127.0.0.1:8787/      # 看板
 ```
@@ -64,7 +182,27 @@ open http://127.0.0.1:8787/      # 看板
 > Chromium 由 Playwright 按 `package.json` 里的版本下载，不需要宿主机预装浏览器。
 > 网络受限时可加构建参数：`docker compose build --build-arg APT_MIRROR=<host> --build-arg NPM_REGISTRY=<url>`。
 
-冒烟（会真的并发开 3 个浏览器，跑完自动关）：
+### macOS 与小型 Linux 主机
+
+在 4 核、8 GB 的 Colima 环境里，可把以下配置放进 `mcp/.env`，方便后续直接执行 `docker compose up -d`。用户 ID 和组 ID 分别用 `id -u` 与 `id -g` 的结果替换。该文件不进 Git 或镜像。
+
+```dotenv
+PODS_UID=501
+PODS_GID=20
+PODS_CPUS=4
+PODS_MEMORY=6g
+PODS_MAX=3
+```
+
+Compose 默认值分别为 1000、1000、6、12g 和 6。服务只监听本机回环地址。多个会话共享同一个容器和宿主网络。录像和 Trace 可能包含页面数据，请按敏感资料管理。
+
+`ttl_minutes` 覆盖单个会话的空闲分钟数，0 表示关闭该会话的自动回收。后台每 15 秒检查一次，跳过排队和执行中的 MCP 操作。看板刷新和截图不会续期。直接操作 noVNC 或外部 CDP 时，部分输入不会产生 MCP 操作记录，长时间接管请预留足够的空闲时间。
+
+### 验证
+
+在默认无令牌的本机 Compose 环境中，可从仓库根目录运行 `DSH_LIVE_TEST=1 node --test tests/pod.live.test.mjs`。它用测试宿主挂载真实插件，访问内置演示页，核对截图、会话清理、录像范围请求和归档原因。
+
+以下命令在 `mcp/` 运行，会并发打开 3 个浏览器并自动关闭。默认使用内置页面，设置 `SMOKE_URL` 可替换测试地址。
 
 ```bash
 node scripts/smoke.mjs
@@ -129,7 +267,7 @@ node scripts/interact-test.mjs   # 点击 / 输入 / eval / 快照
         toolCallTimeoutMs: 120000
 ```
 
-保存后会自动重载并重新同步工具列表；工具以 `mcp__browser__*` 出现，共 16 个。
+保存后会自动重载并重新同步工具列表；工具以 `mcp__browser__*` 出现，共 18 个。
 
 ### 其他客户端
 
@@ -139,13 +277,13 @@ claude mcp add --transport http browser-pods http://127.0.0.1:8787/mcp
 # Cursor 等：Transport = HTTP，URL = 上面的地址
 ```
 
-### 工具清单（16 个）
+### 工具清单（18 个）
 
 | 类别 | 工具 |
 |---|---|
 | 生命周期 | `browser_open`、`browser_close`、`browser_list` |
 | 观测 | `browser_view`、`browser_artifacts` |
-| 驱动 | `browser_navigate`、`browser_snapshot`、`browser_click`、`browser_type`、`browser_press`、`browser_eval`、`browser_wait`、`browser_text`、`browser_screenshot`、`browser_console`、`browser_network` |
+| 驱动 | `browser_navigate`、`browser_snapshot`、`browser_click`、`browser_upload`、`browser_download`、`browser_type`、`browser_press`、`browser_eval`、`browser_wait`、`browser_text`、`browser_screenshot`、`browser_console`、`browser_network` |
 
 典型流程：
 
@@ -233,7 +371,7 @@ trace 含页面 DOM 快照，可能有敏感信息。
 | `PUBLIC_HOST` | `127.0.0.1` | 生成 noVNC 链接用的主机名 |
 | `PODS_MAX` | `6` | 最大并发会话 |
 | `POD_IDLE_TTL_MIN` | `60` | 空闲回收分钟数，0 = 不回收 |
-| `MCP_DRIVER_TOOLS` | `1`（compose；代码默认 `0`） | 1 = 含驱动工具（16 个）；0 = 只供应（5 个） |
+| `MCP_DRIVER_TOOLS` | `1`（compose；代码默认 `0`） | 1 = 含驱动工具（18 个）；0 = 只供应（5 个） |
 | `IGNORE_CERT_ERRORS` | `0` | 1 = 新建会话默认跳过 TLS 证书校验（自签/内网站点）；单次会话可用 `browser_open({ ignore_cert_errors })` 覆盖 |
 | `VIEWPORT_W` / `VIEWPORT_H` | `1440` / `900` | 虚拟屏幕尺寸 |
 | `DISPLAY_BASE` / `VNC_PORT_BASE` / `VIEW_PORT_BASE` / `CDP_PORT_BASE` | `101` / `5901` / `6081` / `9223` | 槽位端口基数 |
@@ -286,7 +424,7 @@ mcp/                        # 本仓库中的目录；单独取用时就是项�
 ├── src/
 │   ├── server.mjs          # 控制面：看板 / REST / MCP / 审计
 │   ├── pods.mjs            # 会话生命周期：Xvfb + Chromium + x0vncserver + noVNC + 录制
-│   ├── mcp.mjs             # 16 个 MCP 工具
+│   ├── mcp.mjs             # 18 个 MCP 工具
 │   └── dashboard.html      # 看板
 ├── scripts/
 │   ├── smoke.mjs           # 并发冒烟
