@@ -1,0 +1,203 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>实时浏览器 · Browser Pods</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#edf1f6;color:#172335;font:14px/1.5 -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;display:flex;flex-direction:column;height:100dvh}
+header,footer,.bar,.brand,.right{display:flex;align-items:center;gap:14px}
+header{padding:14px 3vw;background:white;border-bottom:1px solid #d9e1eb;justify-content:space-between}
+.brand{font-size:16px;font-weight:650;gap:9px}
+.brand svg{width:30px;height:30px}
+a{color:#425572;text-decoration:none;font-size:13px}a:hover{text-decoration:underline}
+button{font:inherit;font-weight:600;cursor:pointer;background:#126c60;color:white;border:none;border-radius:9px;padding:10px 18px}
+button:disabled{opacity:.5;cursor:default}button:focus-visible,a:focus-visible{outline:3px solid #62a6ef}
+#state{display:inline-flex;align-items:center;gap:7px;font-weight:500;font-size:13px;color:#455777}
+#state:before{content:"";width:8px;height:8px;border-radius:50%;background:#94a3b8}
+.online #state:before{background:#16a77c}
+.manual #state:before{background:#da7f17}
+.manual button{background:#29394e}
+main{flex:1;min-height:0;display:grid;place-items:center;padding:18px 3vw 4px}
+.panel{width:min(100%,calc((100dvh - 195px)*var(--ratio,1.6)));background:white;border:1px solid #c8d2df;border-radius:12px;box-shadow:0 8px 30px #223e6410;overflow:hidden}
+.manual .panel{outline:3px solid #dfa03d}
+.bar{background:#f9fafc;padding:10px 16px;border-bottom:1px solid #dce3ec;font-size:12px;color:#60718a}
+.bar span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#label{font-weight:600;color:#223655;max-width:45%;flex-shrink:0}
+#last{margin-left:auto;color:#126c60;flex-shrink:0}#id{font-family:monospace;flex-shrink:0}
+#screen{position:relative;aspect-ratio:var(--ratio,1.6);background:#fff;user-select:none;overflow:hidden}
+#frame{width:100%;height:100%;display:block;object-fit:fill;pointer-events:none}
+#frame:not([src]){visibility:hidden}
+.manual #screen{cursor:crosshair;touch-action:none}
+#keys{position:absolute;opacity:0;width:2px;height:2px;pointer-events:none;padding:0;border:0;top:0}
+footer{justify-content:center;min-height:64px;color:#546781;padding:10px 3vw;font-size:13px;text-align:center}
+#hint.error{color:#ac421b}
+@media(max-width:630px){header{gap:8px;flex-wrap:wrap}.brand{font-size:14px}button{padding:8px 11px}.right{gap:8px}#id{display:none}.panel{width:100%}}
+</style>
+<header>
+  <div class="brand"><svg viewBox="0 0 32 32" fill="none" aria-hidden="true"><rect width="32" height="32" rx="9" fill="#126c60"/><path d="M7 10a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v11H7zM12 25h8M16 21v4M7 12h18" stroke="#fff" stroke-width="1.7" stroke-linejoin="round"/></svg>Browser Pods</div>
+  <div class="right"><a href="/">会话看板</a><span id="state">正在连接</span><button id="take" disabled>人工接管</button></div>
+</header>
+<main><section class="panel">
+  <div class="bar"><span id="label">实时浏览器</span><span id="url"></span><span id="last"></span><span id="id"></span></div>
+  <div id="screen">
+    <img id="frame" alt="浏览器页面实时画面" draggable="false">
+    <textarea id="keys" tabindex="-1" disabled autocomplete="off" spellcheck="false" aria-label="向接管页面输入文字"></textarea>
+  </div>
+</section></main>
+<footer><span id="hint" role="status">正在等待首帧…</span></footer>
+<script>
+const $ = (id) => document.getElementById(id);
+const endpoint = location.pathname, id = endpoint.split('/').pop();
+const screenEl = $('screen'), frame = $('frame'), keys = $('keys'), button = $('take');
+$('id').textContent = id;
+const viewer = crypto.randomUUID();
+let handoff, source, target, manual = false, paused = false, working = false, ended = false;
+let queue = Promise.resolve(), errorUntil = 0;
+function error(message) {
+  errorUntil = Date.now() + 4000;
+  $('hint').textContent = message;
+  $('hint').className = 'error';
+}
+function render() {
+  const online = !!target && !!source && !ended;
+  document.body.classList.toggle('manual', manual);
+  document.body.classList.toggle('online', online);
+  keys.disabled = !manual || !online;
+  button.disabled = working || (!online && !manual) || ended;
+  button.textContent = manual ? '交还给 Agent' : paused ? '继续接管' : '人工接管';
+  $('state').textContent = ended ? '会话已结束' : !online ? '正在连接' : manual ? '人工操作中' : paused ? '自动操作已暂停' : handoff ? '等待接管' : '实时观看';
+  if (ended || Date.now() > errorUntil) {
+    $('hint').className = '';
+    $('hint').textContent = ended ? '请返回会话看板查看记录。'
+      : manual ? '点击画面后可输入、粘贴或滚动。关闭窗口会保留暂停状态，请先交还控制权。'
+      : paused ? '会话已暂停。如其他窗口已关闭，最多等待 20 秒即可重新接管。'
+      : handoff ? handoff.access.message + ' 点击「人工接管」，处理完成后请交还。'
+      : '当前仅观看。接管后，本会话的 MCP 和配套插件会暂停自动操作。';
+  }
+}
+function disconnect() {
+  source?.close();
+  source = target = null;
+  frame.removeAttribute('src');
+  render();
+}
+function connect() {
+  if (source || document.hidden || ended) return;
+  const stream = new EventSource(endpoint + '/stream');
+  source = stream;
+  stream.addEventListener('frame', (ev) => {
+    if (stream !== source) return;
+    const data = JSON.parse(ev.data);
+    frame.onload = () => {
+      if (stream !== source) return;
+      document.documentElement.style.setProperty('--ratio', frame.naturalWidth / frame.naturalHeight);
+      if (target !== data.target) { target = data.target; render(); }
+    };
+    frame.src = 'data:image/jpeg;base64,' + data.image;
+  });
+  stream.onerror = () => {
+    if (stream !== source) return;
+    target = null;
+    render();
+  };
+}
+async function post(op, fields = {}) {
+  const res = await fetch(endpoint + '/control', {
+    method:'POST', headers:{ 'content-type':'application/json', 'x-viewer':viewer },
+    body:JSON.stringify({ op, ...fields }),
+  });
+  const result = await res.json();
+  if (!res.ok) throw new Error(result.error || '操作失败');
+  return result;
+}
+async function status() {
+  if (document.hidden || ended) return;
+  try {
+    const res = await fetch('/api/sessions/' + id, { cache:'no-store' });
+    if (res.status === 404) { ended = true; manual = false; disconnect(); return; }
+    if (!res.ok) throw new Error('读取会话失败');
+    const info = await res.json();
+    $('label').textContent = info.label;
+    $('url').textContent = info.url;
+    const names = { goto:'打开页面', navigate:'页面跳转', click:'点击', type:'输入', press:'按键', screenshot:'截图', takeover:'人工接管', resume:'已交还' };
+    const event = info.events?.findLast(e => names[e.kind]);
+    $('last').textContent = event ? new Date(event.t).toLocaleTimeString('zh-CN',{hour12:false}) + ' · ' + names[event.kind] : '';
+    handoff = info.handoff;
+    if (!working) paused = info.manual;
+    render();
+  } catch (e) { error(e.message); }
+}
+button.onclick = async () => {
+  working = true;
+  render();
+  try {
+    await queue;
+    const result = await post(manual ? 'release' : 'take');
+    manual = paused = result.manual;
+    if (!manual) handoff = null;
+    errorUntil = 0;
+  } catch (e) { error(e.message); }
+  finally { working = false; render(); }
+};
+function input(kind, fields) {
+  if (!manual || !target || working || document.hidden) return;
+  const sent = target;
+  queue = queue.then(() => {
+    if (manual && sent === target && !document.hidden) return post('input', { target:sent, kind, ...fields });
+  }).catch((e) => { error(e.message); });
+}
+function point(e) {
+  const r = screenEl.getBoundingClientRect();
+  return { x:(e.clientX-r.left)/r.width, y:(e.clientY-r.top)/r.height };
+}
+screenEl.onclick = (e) => {
+  if (!manual || !target) return;
+  keys.style.left = e.offsetX + 'px';
+  keys.style.top = e.offsetY + 'px';
+  keys.focus({preventScroll:true});
+  input('click', { ...point(e), count:e.detail });
+};
+let lastMove = 0;
+screenEl.onpointermove = (e) => {
+  if (manual && Date.now() - lastMove > 90) { lastMove = Date.now(); input('move', point(e)); }
+};
+screenEl.addEventListener('wheel', (e) => {
+  if (manual && !e.ctrlKey) {
+    e.preventDefault();
+    input('wheel', { ...point(e), dx:e.deltaX, dy:e.deltaY });
+  }
+}, { passive:false });
+keys.onkeydown = (e) => {
+  if (e.isComposing || e.keyCode === 229) return;
+  let key;
+  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'a') key = (e.metaKey ? 'Meta' : 'Control') + '+a';
+  else if (!e.metaKey && !e.ctrlKey && !e.altKey && /^(Tab|Enter|Escape|Backspace|Delete|ArrowUp|ArrowDown|ArrowLeft|ArrowRight|PageUp|PageDown|Home|End)$/.test(e.key)) {
+    key = (e.shiftKey ? 'Shift+' : '') + e.key;
+  }
+  if (key) { e.preventDefault(); input('key', {key}); }
+};
+function commit() {
+  const text = keys.value;
+  keys.value = '';
+  if (text) input('text', {text});
+}
+keys.oninput = (e) => { if (!e.isComposing) commit(); };
+keys.oncompositionend = () => setTimeout(commit, 0);
+async function renew() {
+  if (!manual || working || document.hidden) return;
+  try { await post('heartbeat'); }
+  catch (e) { manual = false; error(e.message); render(); }
+}
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) { keys.blur(); disconnect(); }
+  else { renew(); connect(); status(); }
+});
+window.addEventListener('pagehide', disconnect);
+window.addEventListener('pageshow', connect);
+setInterval(renew, 5000);
+setInterval(status, 2000);
+connect();
+status();
+</script>
+</html>

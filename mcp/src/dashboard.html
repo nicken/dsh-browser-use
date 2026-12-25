@@ -18,7 +18,7 @@
   .pills { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
   .pill { padding: 4px 10px; border-radius: 999px; background: var(--panel2); border: 1px solid var(--line); color: var(--dim); font-size: 12px; }
   .pill b { color: var(--fg); font-weight: 600; }
-  main { padding: 18px 22px 60px; display: grid; gap: 16px; grid-template-columns: repeat(auto-fill, minmax(420px, 1fr)); }
+  main { padding: 18px 22px 60px; display: grid; gap: 16px; grid-template-columns: repeat(auto-fill, minmax(min(420px, 100%), 1fr)); }
   .card { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; overflow: hidden; display: flex; flex-direction: column; }
   .card-head { display: flex; gap: 8px; align-items: center; justify-content: space-between; padding: 10px 14px; border-bottom: 1px solid var(--line); }
   .name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -37,17 +37,17 @@
   .events { margin: 0; padding: 8px 14px 12px; list-style: none; display: grid; gap: 3px; max-height: 128px; overflow: auto; border-top: 1px dashed var(--line); }
   .events li { color: var(--dim); font-size: 11.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .events code { color: #c3cbd8; background: var(--panel2); border-radius: 4px; padding: 0 4px; }
-  .actions { display: flex; gap: 8px; padding: 10px 14px; border-top: 1px solid var(--line); }
+  .actions { display: flex; flex-wrap: wrap; gap: 8px; padding: 10px 14px; border-top: 1px solid var(--line); }
   button, .btn { font: inherit; font-size: 12px; padding: 6px 12px; border-radius: 8px; border: 1px solid var(--line); background: var(--panel2); color: var(--fg); cursor: pointer; text-decoration: none; }
   button:hover, .btn:hover { border-color: var(--accent); }
   button.danger:hover { border-color: var(--bad); color: var(--bad); }
   .empty { grid-column: 1 / -1; text-align: center; padding: 60px 20px; color: var(--dim); border: 1px dashed var(--line); border-radius: 12px; }
-  .empty pre { text-align: left; display: inline-block; margin: 14px auto 0; background: var(--panel); border: 1px solid var(--line); padding: 14px 18px; border-radius: 10px; color: #c3cbd8; font-size: 12px; }
+  .empty pre { white-space: pre-wrap; overflow-wrap: anywhere; text-align: left; display: inline-block; margin: 14px auto 0; background: var(--panel); border: 1px solid var(--line); padding: 14px 18px; border-radius: 10px; color: #c3cbd8; font-size: 12px; }
   footer { color: #6b7484; font-size: 11.5px; padding: 0 22px 30px; }
   .replay { padding: 0 22px 40px; }
   .replay h2 { font-size: 14px; font-weight: 600; margin: 8px 0 4px; }
   .replay .sub { color: var(--dim); font-size: 12px; margin-bottom: 14px; }
-  .replay-grid { display: grid; gap: 14px; grid-template-columns: repeat(auto-fill, minmax(360px, 1fr)); }
+  .replay-grid { display: grid; gap: 14px; grid-template-columns: repeat(auto-fill, minmax(min(360px, 100%), 1fr)); }
   .rec { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; overflow: hidden; }
   .rec-head { display: flex; justify-content: space-between; gap: 8px; padding: 9px 13px; border-bottom: 1px solid var(--line); font-size: 12.5px; }
   .rec-head small { color: var(--dim); }
@@ -58,12 +58,16 @@
   .rec-actions { display: flex; gap: 8px; padding: 9px 13px; border-top: 1px solid var(--line); flex-wrap: wrap; }
   .rec-actions a, .rec-actions button { font-size: 11.5px; padding: 5px 10px; }
   a { color: var(--accent); }
+  .attention { display:block; margin:8px 0; padding:10px; border-radius:6px; color:#ffc976; background:#302719; font-size:13px; }
+  .attention:empty { display:none; }
 </style>
 </head>
 <body>
 <header>
-  <h1>Browser Pods <span>每个 agent 一个独立虚拟浏览器</span></h1>
+  <h1>Browser Pods <span id="runtime">每个 agent 一个独立虚拟浏览器</span></h1>
   <div class="pills">
+    <button id="notify" hidden>开启接管通知</button>
+    <button id="demo" hidden>体验实时接管</button>
     <div class="pill">会话 <b id="count">-</b> / <span id="max">-</span></div>
     <div class="pill">自动刷新 <b id="tick">on</b></div>
     <div class="pill"><a href="/api/sessions" target="_blank">JSON</a></div>
@@ -76,7 +80,7 @@
   <div class="replay-grid" id="replay"></div>
 </section>
 <footer>
-  实时画面地址（live_view_url）就是该会话独占的虚拟桌面，可交互接管，不会碰你正在用的桌面。
+  <span id="view-note">打开实时画面可接管虚拟桌面。</span>
   MCP 端点：<code id="mcp"></code>
 </footer>
 
@@ -94,7 +98,28 @@ function ago(ts) {
   return Math.round(d / 3600e3) + 'h 前';
 }
 
-function card(s, cfg) {
+function pageLink(url) {
+  return /^https?:\/\//i.test(url) ? url : '#';
+}
+
+function metadata(s) {
+  const deadline = s.expires_at ? fmtTime(s.expires_at) : '—';
+  return `<span>创建 ${esc(ago(s.created_at))}</span><span>活动 ${esc(ago(s.last_used_at))}</span>
+    <span>操作 ${s.stats?.ops ?? 0} 次</span><span>截图 ${s.stats?.screenshots ?? 0} 张</span>
+    <span>CDP ${esc(s.cdp_url || '-')}</span><span>预计回收 ${esc(deadline)}</span>`;
+}
+
+const notify = document.getElementById('notify');
+const canNotify = () => 'Notification' in window && Notification.permission === 'granted';
+notify.onclick = async () => {
+  if (await Notification.requestPermission() === 'granted') notify.hidden = true;
+  else notify.textContent = '请在浏览器中允许通知';
+};
+function attention(s) {
+  return s.handoff && !s.manual ? '等待接管 · ' + s.handoff.access.message : '';
+}
+
+function card(s) {
   const st = state.get(s.id) || {};
   const thumbSrc = `/api/sessions/${encodeURIComponent(s.id)}/screenshot.jpg?t=${st.shotAt || 0}`;
   const isReady = s.state === 'ready';
@@ -104,33 +129,31 @@ function card(s, cfg) {
   <section class="card" data-id="${esc(s.id)}">
     <div class="card-head">
       <div class="name">${esc(s.label)}<small>${esc(s.owner)} · ${esc(s.profile)}</small></div>
-      <div class="badge ${esc(s.state)}">${esc(s.state)}</div>
+      <div class="badge ${esc(s.state)}">${s.manual ? '人工接管中' : esc(s.state)}</div>
     </div>
     <div class="thumb">
-      ${isReady ? `<img src="${thumbSrc}" alt="live screenshot" onerror="this.style.display='none';this.nextElementSibling.style.display='grid'">` : ''}
+      ${isReady ? `<img src="${thumbSrc}" alt="live screenshot" onload="this.style.display='block';this.nextElementSibling.style.display='none'" onerror="this.style.display='none';this.nextElementSibling.style.display='grid'">` : ''}
       <div class="ph" style="${isReady ? 'display:none' : ''}">${isReady ? '截图加载中…' : '会话未就绪'}</div>
     </div>
     <div class="body">
-      <a class="url" href="${esc(s.url || '#')}" target="_blank" rel="noreferrer">${esc(short(s.url || '(blank)', 96))}</a>
+      <a class="url" href="${esc(pageLink(s.url))}" target="_blank" rel="noreferrer">${esc(short(s.url || '(blank)', 96))}</a>
       <div class="title">${esc(short(s.title || '—', 96))}</div>
-      <div class="meta">
-        <span>创建 ${esc(ago(s.created_at))}</span>
-        <span>活动 ${esc(ago(s.last_used_at))}</span>
-        <span>操作 ${s.stats?.ops ?? 0} 次</span>
-        <span>截图 ${s.stats?.screenshots ?? 0} 张</span>
-        <span>CDP ${esc(s.cdp_url || '-')}</span>
-      </div>
+      <a class="attention" role="alert" href="${esc(s.live_view_url || '#')}" target="_blank" rel="noreferrer">${esc(attention(s))}</a>
+      <div class="meta">${metadata(s)}</div>
     </div>
     <ul class="events">${events || '<li>暂无操作记录</li>'}</ul>
     <div class="actions">
-      <a class="btn" href="${esc(s.live_view_url)}" target="_blank" rel="noreferrer">打开实时画面</a>
-      <button data-act="shot">刷新截图</button>
-      <button data-act="close" class="danger">关闭会话</button>
+      ${s.live_view_url ? `<a class="btn" href="${esc(s.live_view_url)}" target="_blank" rel="noreferrer">打开实时画面</a>` : ''}
+      <button data-act="shot" ${isReady ? '' : 'disabled'}>刷新截图</button>
+      <button data-act="close" class="danger" ${isReady && !s.manual ? '' : 'disabled'}>${s.mode === 'external' ? '断开连接' : '关闭会话'}</button>
     </div>
   </section>`;
 }
 
+let polling = false, pollTimer, empty = false;
 async function poll() {
+  if (polling || (document.hidden && !canNotify())) return;
+  polling = true;
   try {
     const r = await fetch('/api/sessions', { cache: 'no-store' });
     const data = await r.json();
@@ -138,43 +161,62 @@ async function poll() {
     document.getElementById('max').textContent = data.max;
     document.getElementById('tick').textContent = 'on';
 
-    if (!data.sessions.length) {
+    empty = data.sessions.length === 0;
+    if (empty) {
+      if (grid.querySelector('.empty')) return;
+      state.clear();
       grid.innerHTML = `<div class="empty">目前没有会话。<br>让 agent 调一次 <code>browser_open</code> 就会出现，结束用 <code>browser_close</code>。<pre>{"name":"browser_open","arguments":{"label":"demo","owner":"me"}}</pre></div>`;
       return;
     }
 
+    grid.querySelector('.empty')?.remove();
     const seen = new Set();
     for (const s of data.sessions) {
       seen.add(s.id);
       const prev = state.get(s.id) || {};
+      if (attention(s) && prev.notified !== s.handoff.requested_at && canNotify()) {
+        try {
+          const n = new Notification('浏览器等待接管', { body: s.handoff.access.message, tag: s.id });
+          n.onclick = () => window.open(s.live_view_url, '_blank', 'noopener');
+          prev.notified = s.handoff.requested_at;
+        } catch { /* The in-page alert stays available. */ }
+      }
+      if (document.hidden) { state.set(s.id, prev); continue; }
       // 每 4 秒刷新一次缩略图
       const shotAt = (Date.now() - (prev.shotAt || 0) > 4000) ? Date.now() : prev.shotAt;
-      state.set(s.id, { ...prev, shotAt });
-      const html = card(s, {});
+      state.set(s.id, { notified: prev.notified, shotAt, status: s.state, live: s.live_view_url });
       const existing = grid.querySelector(`[data-id="${CSS.escape(s.id)}"]`);
-      if (existing) {
+      if (!existing || prev.status !== s.state || prev.live !== s.live_view_url) {
+        if (existing) existing.outerHTML = card(s);
+        else grid.insertAdjacentHTML('beforeend', card(s));
+      } else {
         const img = existing.querySelector('.thumb img');
         if (img && shotAt !== prev.shotAt) img.src = `/api/sessions/${encodeURIComponent(s.id)}/screenshot.jpg?t=${shotAt}`;
         // 只更新文本区域，避免整卡重绘打断图片加载
         existing.querySelector('.badge').className = 'badge ' + s.state;
-        existing.querySelector('.badge').textContent = s.state;
+        existing.querySelector('.badge').textContent = s.manual ? '人工接管中' : s.state;
         existing.querySelector('.url').textContent = short(s.url || '(blank)', 96);
-        existing.querySelector('.url').href = s.url || '#';
+        existing.querySelector('.url').href = pageLink(s.url);
         existing.querySelector('.title').textContent = short(s.title || '—', 96);
         existing.querySelector('.events').innerHTML = (s.events || []).slice(-6).reverse()
           .map(e => `<li><code>${esc(e.kind)}</code> ${esc(short(e.text, 88))}</li>`).join('') || '<li>暂无操作记录</li>';
-        existing.querySelector('.meta').innerHTML =
-          `<span>创建 ${esc(ago(s.created_at))}</span><span>活动 ${esc(ago(s.last_used_at))}</span>` +
-          `<span>操作 ${s.stats?.ops ?? 0} 次</span><span>截图 ${s.stats?.screenshots ?? 0} 张</span>`;
-      } else {
-        grid.insertAdjacentHTML('beforeend', html);
+        existing.querySelector('.attention').textContent = attention(s);
+        existing.querySelector('.meta').innerHTML = metadata(s);
+        existing.querySelector('[data-act=close]').disabled = s.state !== 'ready' || s.manual;
       }
     }
     for (const el of [...grid.querySelectorAll('.card')]) {
-      if (!seen.has(el.dataset.id)) el.remove();
+      if (!seen.has(el.dataset.id)) {
+        state.delete(el.dataset.id);
+        el.remove();
+      }
     }
   } catch (e) {
     document.getElementById('tick').textContent = 'off';
+  } finally {
+    polling = false;
+    clearTimeout(pollTimer);
+    if (!document.hidden || canNotify()) pollTimer = setTimeout(poll, empty && !canNotify() ? 8000 : 2000);
   }
 }
 
@@ -189,9 +231,17 @@ grid.addEventListener('click', async (ev) => {
     if (img) img.src = `/api/sessions/${encodeURIComponent(id)}/screenshot.jpg?t=${Date.now()}`;
   }
   if (btn.dataset.act === 'close') {
-    if (!confirm('关闭这个会话？它的 Chromium / 虚拟显示器都会被回收。')) return;
-    await fetch(`/api/sessions/${encodeURIComponent(id)}/close`, { method: 'POST' });
-    poll();
+    if (!confirm(btn.textContent === '断开连接' ? '断开此连接并保留外部浏览器？' : '关闭这个会话并归档？')) return;
+    btn.disabled = true;
+    try {
+      const res = await fetch(`/api/sessions/${encodeURIComponent(id)}/close`, { method: 'POST' });
+      if (!res.ok) throw new Error((await res.json()).error);
+      pollReplay();
+      poll();
+    } catch (e) {
+      btn.disabled = false;
+      alert(e.message);
+    }
   }
 });
 
@@ -203,6 +253,7 @@ function fmtBytes(n) { return n > 1048576 ? (n / 1048576).toFixed(1) + ' MB' : M
 function fmtTime(iso) { return iso ? new Date(iso).toLocaleString('zh-CN', { hour12: false }) : '-'; }
 
 async function pollReplay() {
+  if (document.hidden) return scheduleReplay();
   // 正在播放时不重绘，避免打断
   if ([...replayEl.querySelectorAll('video')].some(v => !v.paused)) { scheduleReplay(); return; }
   try {
@@ -212,7 +263,7 @@ async function pollReplay() {
     if (sig === replaySig) { scheduleReplay(); return; }
     replaySig = sig;
     if (!artifacts.length) {
-      replayEl.innerHTML = '<div class="empty" style="padding:28px">还没有归档。会话关闭（browser_close / 空闲超时 / 看板关闭）后，录像和 trace 会归档到这里。</div>';
+      replayEl.innerHTML = '<div class="empty" style="padding:28px">还没有归档。会话关闭后可在这里查看操作记录及已开启的录制内容。</div>';
       scheduleReplay();
       return;
     }
@@ -226,9 +277,11 @@ async function pollReplay() {
         ${video ? `<video controls preload="metadata" src="${base}/${encodeURIComponent(video.name)}"></video>`
                 : '<div class="no-video">没有录像（可能未开启录制，或会话启动即失败）</div>'}
         <div class="rec-body">
-          <div>最后页面：<a href="${esc(a.last_url || '#')}" target="_blank" rel="noreferrer">${esc(short(a.last_url || '-', 70))}</a></div>
+          <div>最后页面：<a href="${esc(pageLink(a.last_url))}" target="_blank" rel="noreferrer">${esc(short(a.last_url || '-', 70))}</a></div>
           <div>操作 ${a.stats?.ops ?? 0} 次 · 截图 ${a.stats?.screenshots ?? 0} 张 · 控制台报错 ${(a.console_errors || []).length} · 网络异常 ${(a.network_issues || []).length}</div>
-          <div>${(a.files || []).map(f => `<span>${esc(f.name)} ${esc(fmtBytes(f.bytes))}</span>`).join(' · ')}</div>
+          <div>${(a.files || []).map(f => f.name.startsWith('download-')
+            ? `<a href="${base}/${encodeURIComponent(f.name)}" download>下载文件 ${esc(f.name.slice(9, 17))} · ${esc(fmtBytes(f.bytes))}</a>`
+            : `<span>${esc(f.name)} ${esc(fmtBytes(f.bytes))}</span>`).join(' · ')}</div>
         </div>
         <div class="rec-actions">
           ${trace ? `<a class="btn" href="${base}/trace.zip" download>下载 trace.zip</a>
@@ -243,7 +296,7 @@ async function pollReplay() {
   }
   scheduleReplay();
 }
-function scheduleReplay() { clearTimeout(replayTimer); replayTimer = setTimeout(pollReplay, 8000); }
+function scheduleReplay() { clearTimeout(replayTimer); if (!document.hidden) replayTimer = setTimeout(pollReplay, empty ? 30000 : 8000); }
 
 replayEl.addEventListener('click', async (ev) => {
   const copy = ev.target.closest('button[data-copy]');
@@ -265,13 +318,53 @@ replayEl.addEventListener('click', async (ev) => {
 
 pollReplay();
 
+const demo = document.getElementById('demo');
+demo.onclick = async () => {
+  demo.disabled = true;
+  demo.textContent = '正在启动…';
+  async function call(name, args) {
+    const response = await fetch('/mcp', {
+      method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }),
+    });
+    const { error, result } = await response.json();
+    if (error || result?.isError) throw new Error(error?.message || result.content[0].text);
+    return JSON.parse(result.content[0].text);
+  }
+  let session;
+  try {
+    session = await call('browser_open', { label: '接管演示 · 订单查询', owner: '本机看板', ttl_minutes: 5 });
+    await call('browser_navigate', { session_id: session.id, url: location.origin + '/demo' });
+    location.assign(session.live_view_url);
+  } catch (err) {
+    if (session) await call('browser_close', {session_id: session.id}).catch(() => {});
+    alert(err.message);
+    demo.disabled = false;
+    demo.textContent = '体验实时接管';
+  }
+};
+
 fetch('/api/config').then(r => r.json()).then(cfg => {
+  if (cfg.runtime === 'native') {
+    demo.hidden = !cfg.driver_tools;
+    notify.hidden = !cfg.driver_tools || !('Notification' in window) || canNotify();
+    document.title = 'Browser Pods · 本机浏览器';
+    document.getElementById('runtime').textContent = cfg.headless ? '本机模式 · 无头浏览器' : '本机模式 · 可见窗口';
+    document.getElementById('view-note').textContent = '点击「打开实时画面」观看页面，选择「人工接管」暂停自动操作。';
+    document.querySelector('.replay h2').textContent = '历史会话';
+    document.querySelector('.replay .sub').textContent =
+      `当前设置 · 录像${cfg.recording.video ? '开启' : '关闭'} · Trace ${cfg.recording.trace ? '开启' : '关闭'}`;
+  }
   document.getElementById('mcp').textContent = cfg.mcp_endpoint;
   document.getElementById('max').textContent = cfg.max;
 }).catch(() => {});
 
 poll();
-setInterval(poll, 2000);
+
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) { poll(); pollReplay(); }
+  else if (canNotify()) poll();
+});
 </script>
 </body>
 </html>

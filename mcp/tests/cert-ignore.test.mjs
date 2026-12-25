@@ -55,6 +55,21 @@ test('默认校验证书，显式 ignore 后才放行', async () => {
   const pods = [];
 
   try {
+    // The HTTPS fixture already owns this port. Never advertise it as this pod's CDP.
+    const originalPort = P.config.cdpPortBase;
+    P.config.cdpPortBase = port;
+    const keep = P.config.keepProfiles;
+    P.config.keepProfiles = false;
+    const profile = path.join(P.config.dataDir, 'profiles', 'existing');
+    fs.mkdirSync(profile, { recursive: true });
+    fs.writeFileSync(path.join(profile, 'marker'), 'existing');
+    await assert.rejects(async () => {
+      pods.push(await P.createPod({ label: 'port-conflict', profileKey: 'existing' }));
+    }, /CDP.*占用/);
+    assert.equal(P.counts().pods, 0);
+    assert.equal(fs.readFileSync(path.join(profile, 'marker'), 'utf8'), 'existing');
+    P.config.keepProfiles = keep;
+    P.config.cdpPortBase = originalPort;
     const strictPod = await P.createPod({ label: 'cert-strict' });
     pods.push(strictPod);
     const strictPage = P.activePage(strictPod);

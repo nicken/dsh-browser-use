@@ -39,8 +39,8 @@ WORKDIR /app
 ENV NODE_ENV=production \
     PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
 
-COPY package.json ./
-RUN npm install --omit=dev --no-audit --no-fund --registry="$NPM_REGISTRY" \
+COPY package.json package-lock.json ./
+RUN npm ci --replace-registry-host=always --omit=dev --no-audit --no-fund --registry="$NPM_REGISTRY" \
     && npm cache clean --force
 
 # 与 package.json 里的 playwright 版本严格匹配的 Chromium
@@ -51,7 +51,7 @@ RUN npx playwright install chromium \
 
 COPY src ./src
 # 源码可读；compose 再以宿主 uid 运行（直接 docker run 时默认 root）
-RUN chmod -R a+rX /app
+RUN chmod -R a+rX /app && install -d -m 1777 /tmp/.X11-unix
 
 ENV DATA_DIR=/data \
     LISTEN_HOST=127.0.0.1 \

@@ -1,13 +1,16 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
+import { upload, download, uploadDir } from './files.mjs';
 import * as P from './pods.mjs';
+import { observe, byRef } from './observations.mjs';
+import { classify, inspectAccess, navigationIssue, redactUrlSecrets } from './access.mjs';
 
 const ok = (obj) => ({
   content: [{ type: 'text', text: typeof obj === 'string' ? obj : JSON.stringify(obj, null, 2) }],
 });
 
 const fail = (err) => ({
-  content: [{ type: 'text', text: `操作失败：${err?.message || err}` }],
+  content: [{ type: 'text', text: `操作失败：${redactUrlSecrets(err?.message || err)}` }],
   isError: true,
 });
 
@@ -15,11 +18,12 @@ const guard = (fn) => async (args) => {
   try {
     return await fn(args);
   } catch (err) {
+    if (err.handoff) return ok({ executed: false, handoff: err.handoff });
     return fail(err);
   }
 };
 
-const SESSION = z.string().describe('browser_attach 返回的 session_id');
+const SESSION = z.string().describe('browser_open 返回的 session_id');
 
 /** 补全协议：支持 data:/file:/about:，本机地址用 http，其余默认 https */
 function normalizeUrl(input) {
@@ -40,12 +44,20 @@ function certificateHint(err, pod, target) {
   return new Error(`访问 ${target} 时证书校验失败：${message.slice(0, 300)} ${hint}`);
 }
 
-function resolveLocator(page, { selector, role, name, text, index }) {
+const REF = z.string().regex(/^@?e\d+$/).optional().describe('最近快照中的元素编号，如 @e2。失效后重新快照');
+const OBSERVE = z.boolean().optional().describe('操作后附带 observation 增量快照，首次或换页时为全量');
+
+async function resolveLocator(pod, page, { ref, selector, role, name, text, index }) {
+  if (ref) {
+    if ([selector, role, name, text, index].some(v => v != null)) throw new Error('ref 不能与其他定位参数同时使用');
+    return byRef(pod, page, ref);
+  }
+  if (/^@e\d+$/.test(selector)) return byRef(pod, page, selector);
   let loc;
   if (selector) loc = page.locator(selector);
   else if (role) loc = page.getByRole(role, name ? { name } : {});
   else if (text) loc = page.getByText(text);
-  else throw new Error('需要提供 selector、role（可配 name）或 text 三者之一来定位元素');
+  else throw new Error('需要提供 ref、selector、role（可配 name）或 text 来定位元素');
   const idx = Number.isInteger(index) ? index : 0;
   return loc.nth(idx);
 }
@@ -57,22 +69,70 @@ async function pageOf(session_id) {
   return { pod, page };
 }
 
-async function run(pod, fn) {
+async function checkAccess(pod) {
+  if (!P.config.native || pod.external) return null;
+  const access = await inspectAccess(P.activePage(pod));
+  if (access?.needs_human && pod.autoHandoff !== false) P.requestHandoff(pod, access);
+  return access;
+}
+
+async function run(pod, fn, { checkBefore = false, after = false } = {}) {
   return P.withPod(pod, async () => {
+    if (checkBefore) {
+      await checkAccess(pod);
+      if (pod.handoff) return ok({ executed: false, handoff: pod.handoff });
+    }
     pod.stats.ops += 1;
-    return fn();
+    let result;
+    try {
+      result = await fn();
+    } catch (err) {
+      const access = err.access || await checkAccess(pod);
+      if (!access) throw err;
+      return { ...ok({ error: redactUrlSecrets(err.message), access, handoff: pod.handoff }), isError: true };
+    }
+    const access = await checkAccess(pod);
+    if (access || after) {
+      const item = result.content[0];
+      const data = JSON.parse(item.text);
+      if (access) Object.assign(data, { access, handoff: pod.handoff });
+      if (after && !pod.handoff) {
+        // A failed observation must never turn a completed write into a failed action.
+        try {
+          const page = P.activePage(pod);
+          data.observation = await observe(pod, page, { incremental: true });
+          data.url = redactUrlSecrets(page.url());
+        } catch {
+          data.observation_error = '操作已执行，请重新 browser_snapshot 核对，不要重复提交';
+        }
+      }
+      item.text = JSON.stringify(data);
+    }
+    return result;
   });
 }
 
+const act = (pod, fn, after) => run(pod, fn, { checkBefore: true, after });
+
 export function buildMcpServer() {
-  // 单 MCP 模式：compose 里 MCP_DRIVER_TOOLS=1，供应 + 驱动共 16 个工具。
+  // 单 MCP 模式：compose 里 MCP_DRIVER_TOOLS=1，供应 + 驱动共 18 个工具。
   // 设 MCP_DRIVER_TOOLS=0 可退回纯供应（5 个），页面操作交给外部驱动 MCP。
   const driverTools = P.config.driverTools;
-  const instructions = driverTools
+  const instructions = P.config.native
+    ? '本机浏览器模式。browser_open 创建独立用户目录，browser_list 查看会话，browser_close 关闭。' +
+      (driverTools ? '使用 browser_navigate 等工具驱动。' : '使用 cdp_url 驱动。') +
+      (driverTools ? '内部验证需复用登录时用 browser_open(site_url=系统地址)，再 browser_navigate 到目标页。' +
+      '用 browser_upload 选文件，用 browser_download 直接点击下载，无需提前点击。' +
+      '用 browser_snapshot 获取 @e 编号，点击或输入时传 ref 和 observe=true，页面变化后以新快照为准。' +
+      '返回 handoff 时立即把原因和 live_view_url 发给用户，暂停页面操作，不索取密码或验证码。' +
+      '用 browser_wait(until_resumed=true) 等待，超时仍暂停。交还后用 browser_snapshot 核实进度并继续，勿重复提交。' +
+      '拒绝访问或限流时报告原因，勿反复重试。' : '外部驱动需自行协调人工接管。') +
+      '录像与 trace 以 recording 字段为准。'
+    : driverTools
     ? '浏览器供应 + 页面驱动：每个会话是一套隔离的 Xvfb + Chromium，带 noVNC 实时画面、录像与 trace 归档。' +
       '固定流程：browser_open 拿 session_id（同时返回 live_view_url 与 cdp_url）→ ' +
       '用本服务的 browser_navigate / browser_snapshot / browser_click / browser_type / browser_press / ' +
-      'browser_eval / browser_wait / browser_text / browser_screenshot / browser_console / browser_network 操作页面 → ' +
+      'browser_upload / browser_download / browser_eval / browser_wait / browser_text / browser_screenshot / browser_console / browser_network 操作页面 → ' +
       'browser_close 归档。browser_list 可随时查看所有会话；' +
       '空闲超过 POD_IDLE_TTL_MIN 分钟会自动回收（正在操作的浏览器不受影响）。' +
       '需要性能 trace / Lighthouse / 堆快照时才临时用 chrome-devtools CLI 连返回的 cdp_url；' +
@@ -89,16 +149,27 @@ export function buildMcpServer() {
     { instructions },
   );
 
-  server.registerTool(
+  for (const args of definitions) server.registerTool(...args);
+  return server;
+}
+
+// Each HTTP request needs its own transport. Share only the stateless schemas and handlers.
+function defineTools() {
+  const tools = [];
+  const register = (...args) => tools.push(args);
+  register(
     'browser_open',
     {
       title: '打开浏览器',
       description:
-        '开一个浏览器并连上（返回 session_id）。不传 cdp_url 就新建一个独立的沙箱浏览器；传 cdp_url 则只连接你已有的 Chrome。' +
+        '开一个浏览器并连上（返回 session_id）。不传 cdp_url 就新建一个使用独立配置目录的浏览器；传 cdp_url 则只连接你已有的 Chrome。' +
         '用完后必须 browser_close，否则会占着槽位直到空闲超时被回收。',
       inputSchema: {
         label: z.string().optional().describe('会话名，例如「订单页回归」，看板上能认出来'),
         owner: z.string().optional().describe('归属标记（agent 名称等）'),
+        site_url: z.string().optional().describe('按入口网站复用登录态，传完整 HTTP(S) URL。只选配置目录，仍需 browser_navigate。不可与 profile 或 cdp_url 同用'),
+        restore_session: z.boolean().optional().describe('原生 site_url 会话默认短时复用该站点的临时 Cookie。false 清除并停用这份内存缓存，不影响 Chrome 持久数据'),
+        auto_handoff: z.boolean().optional().describe('本机托管会话检测登录或验证时自动暂停，默认开启。专门测试登录表单时可关闭'),
         profile: z.string().optional().describe('复用命名 profile（保留登录态）；同一个 profile 同时只能被一个浏览器占用'),
         ttl_minutes: z.number().optional().describe('可选：空闲回收分钟数，默认取服务端配置'),
         cdp_url: z.string().optional().describe('可选：连接外部已开调试端口的 Chrome，例如 http://127.0.0.1:9222'),
@@ -111,18 +182,20 @@ export function buildMcpServer() {
           ),
       },
     },
-    guard(async ({ label, owner, profile, ttl_minutes, cdp_url, ignore_cert_errors }) => {
-      const pod = await P.openBrowser({ label, owner, profileKey: profile, ttlMinutes: ttl_minutes, cdpUrl: cdp_url, ignoreCertErrors: ignore_cert_errors });
+    guard(async ({ label, owner, profile, site_url, restore_session, auto_handoff, ttl_minutes, cdp_url, ignore_cert_errors }) => {
+      const pod = await P.openBrowser({ label, owner, siteUrl: site_url, restoreSession: restore_session, profileKey: profile, ttlMinutes: ttl_minutes, cdpUrl: cdp_url, ignoreCertErrors: ignore_cert_errors });
+      pod.autoHandoff = auto_handoff ?? true;
       const info = await P.describePod(pod);
       return ok({
         session_id: pod.id,
         ...info,
-        tip: '操作完 browser_close；想看实时画面就打开 live_view_url。',
+        ...(P.config.driverTools && !pod.external ? { upload_dir: uploadDir(pod) } : {}),
+        tip: info.live_view_url ? '操作完 browser_close；打开 live_view_url 看实时画面。' : '操作完 browser_close；打开 dashboard_url 查看缩略图。',
       });
     }),
   );
 
-  server.registerTool(
+  register(
     'browser_list',
     {
       title: '列出所有浏览器会话',
@@ -135,23 +208,23 @@ export function buildMcpServer() {
     }),
   );
 
-  server.registerTool(
+  register(
     'browser_close',
     {
       title: '关闭浏览器',
       description:
-        '结束会话。本服务创建的浏览器会被停掉并归档录像/trace；通过 cdp_url 连接的外部 Chrome 只会断开连接，不会被杀死。',
+        '结束会话。本服务创建的浏览器会被停掉并归档已开启的录制内容；通过 cdp_url 连接的外部 Chrome 只会断开连接，不会被杀死。',
       inputSchema: { session_id: SESSION, reason: z.string().optional().describe('关闭原因，会写进归档 meta') },
     },
     guard(async ({ session_id, reason }) => ok(await P.closeSession(session_id, reason || 'agent 关闭'))),
   );
 
-  const driverTool = driverTools ? server.registerTool.bind(server) : () => {};
+  const driverTool = P.config.driverTools ? register : () => {};
   driverTool(
     'browser_navigate',
     {
       title: '打开网址',
-      description: '在当前页面跳转到指定 URL，等待加载完成。返回最终 URL、标题、HTTP 状态码。',
+      description: '在当前页面跳转并返回 URL、标题、状态码和可用的 access 原因。若返回 handoff，立即通知用户打开 live_view_url，调用 browser_wait 等待交还。',
       inputSchema: {
         session_id: SESSION,
         url: z.string().describe('目标地址，可省略协议（会自动补 https://）'),
@@ -162,6 +235,9 @@ export function buildMcpServer() {
     guard(async ({ session_id, url, wait_until, timeout_ms }) => {
       const { pod, page } = await pageOf(session_id);
       const target = normalizeUrl(url);
+      if (P.config.native && !/^(https?:\/\/|about:blank$|data:)/i.test(target)) {
+        throw new Error('本机模式只允许 http(s)、about:blank 和 data 页面');
+      }
       return run(pod, async () => {
         let res;
         try {
@@ -170,11 +246,13 @@ export function buildMcpServer() {
             timeout: timeout_ms || 45_000,
           });
         } catch (err) {
-          throw certificateHint(err, pod, target);
+          const failure = certificateHint(err, pod, target);
+          if (P.config.native && !pod.external) failure.access = navigationIssue(err);
+          throw failure;
         }
         P.recordEvent(pod, 'goto', target);
         return ok({
-          url: page.url(),
+          url: redactUrlSecrets(page.url()),
           title: await page.title(),
           status: res ? res.status() : null,
           screenshot_hint: '想让人看画面用 browser_view，想自己判断用 browser_snapshot 或 browser_screenshot',
@@ -188,22 +266,18 @@ export function buildMcpServer() {
     {
       title: '页面结构快照（推荐用来观察）',
       description:
-        '返回页面（或指定区域）的无障碍树 YAML，含元素角色与可见名字。比截图更省 token、更适合定位元素，配合 browser_click 的 role/name 参数使用。',
+        '获取页面结构，交互元素带 [ref=@e1] 编号。点击、输入可直接传 ref。incremental=true 时尝试只返回变化。',
       inputSchema: {
         session_id: SESSION,
+        incremental: z.boolean().optional().describe('与同一页面、同一区域的上一份快照比较，返回 full、delta 或 unchanged'),
         selector: z.string().optional().describe('只快照某个区域，例如 main、#app'),
       },
     },
-    guard(async ({ session_id, selector }) => {
+    guard(async ({ session_id, selector, incremental }) => {
       const { pod, page } = await pageOf(session_id);
       return run(pod, async () => {
-        let tree = '';
-        try {
-          tree = selector ? await page.locator(selector).ariaSnapshot() : await page.ariaSnapshot();
-        } catch (e) {
-          tree = `（ariaSnapshot 不可用：${e.message}）\n` + (await page.innerText('body').catch(() => ''));
-        }
-        return ok({ url: page.url(), title: await page.title(), snapshot: tree.slice(0, 60_000) });
+        const snapshot = await observe(pod, page, { selector, incremental });
+        return ok({ url: redactUrlSecrets(page.url()), title: await page.title(), ...snapshot });
       });
     }),
   );
@@ -219,15 +293,17 @@ export function buildMcpServer() {
         selector: z.string().optional().describe('只截某个元素'),
       },
     },
-    guard(async ({ session_id, full_page }) => {
+    guard(async ({ session_id, full_page, selector }) => {
       const { pod, page } = await pageOf(session_id);
       return run(pod, async () => {
-        const buf = await page.screenshot({ type: 'png', fullPage: !!full_page, timeout: 20_000 });
+        const buf = selector
+          ? await page.locator(selector).first().screenshot({ type: 'png', timeout: 20_000 })
+          : await page.screenshot({ type: 'png', fullPage: !!full_page, timeout: 20_000 });
         pod.stats.screenshots += 1;
-        P.recordEvent(pod, 'screenshot', page.url());
+        P.recordEvent(pod, 'screenshot', redactUrlSecrets(page.url()));
         return {
           content: [
-            { type: 'text', text: JSON.stringify({ url: page.url(), title: await page.title(), bytes: buf.length }) },
+            { type: 'text', text: JSON.stringify({ url: redactUrlSecrets(page.url()), title: await page.title(), bytes: buf.length }) },
             { type: 'image', data: buf.toString('base64'), mimeType: 'image/png' },
           ],
         };
@@ -252,7 +328,7 @@ export function buildMcpServer() {
         const raw = selector ? await page.locator(selector).first().innerText() : await page.innerText('body');
         const limit = max_chars || 20_000;
         return ok({
-          url: page.url(),
+          url: redactUrlSecrets(page.url()),
           title: await page.title(),
           truncated: raw.length > limit,
           text: raw.slice(0, limit),
@@ -266,9 +342,11 @@ export function buildMcpServer() {
     {
       title: '点击元素',
       description:
-        '按 selector 或 role(+name) 或 text 点击。点击后短暂等待网络空闲，方便紧接着验证结果。',
+        '按 ref、selector、role(+name) 或 text 点击。observe=true 时附带操作后的页面变化。',
       inputSchema: {
         session_id: SESSION,
+        ref: REF,
+        observe: OBSERVE,
         selector: z.string().optional().describe('CSS/XPath，例如 "button.submit"'),
         role: z.string().optional().describe('无障碍角色，例如 button、link、textbox'),
         name: z.string().optional().describe('与 role 搭配的元素可访问名称'),
@@ -277,17 +355,47 @@ export function buildMcpServer() {
         button: z.enum(['left', 'right', 'middle']).optional(),
       },
     },
-    guard(async ({ session_id, selector, role, name, text, index, button }) => {
+    guard(async ({ session_id, ref, selector, role, name, text, index, button, observe: after }) => {
       const { pod, page } = await pageOf(session_id);
-      return run(pod, async () => {
-        const loc = resolveLocator(page, { selector, role, name, text, index });
+      return act(pod, async () => {
+        const loc = await resolveLocator(pod, page, { ref, selector, role, name, text, index });
         await loc.click({ button: button || 'left', timeout: 20_000 });
         await page.waitForLoadState('domcontentloaded', { timeout: 5_000 }).catch(() => {});
-        P.recordEvent(pod, 'click', selector || role ? `${role || ''} ${name || ''} ${selector || ''}`.trim() : text);
-        return ok({ clicked: true, url: page.url(), title: await page.title() });
-      });
+        P.recordEvent(pod, 'click', ref || (selector || role ? `${role || ''} ${name || ''} ${selector || ''}`.trim() : text));
+        return ok({ clicked: true, url: redactUrlSecrets(page.url()), title: await page.title() });
+      }, after);
     }),
   );
+
+  const fileTarget = {
+    session_id: SESSION, ref: REF, selector: z.string().optional(), role: z.string().optional(),
+    name: z.string().optional(), text: z.string().optional(), index: z.number().int().nonnegative().optional(),
+    timeout_ms: z.number().int().min(1).max(120000).optional(), observe: OBSERVE,
+  };
+  const transfer = (kind, schema, description, operation) => driverTool('browser_' + kind, {
+    title: kind === 'upload' ? '选择上传文件' : '点击并保存下载',
+    description, inputSchema: { ...fileTarget, ...schema },
+  }, guard(async args => {
+    const { pod, page } = await pageOf(args.session_id);
+    if (pod.external) throw new Error('文件操作仅支持本服务创建的独立浏览器');
+    return act(pod, async () => {
+      const loc = await resolveLocator(pod, page, args);
+      const result = await operation(pod, page, loc, args);
+      P.recordEvent(pod, kind, kind === 'upload' ? result.files.length + ' 个文件' : result.bytes + ' 字节');
+      return ok(result);
+    }, args.observe);
+  }));
+  transfer('upload', {
+    files: z.array(z.object({
+      name: z.string().min(1), text: z.string().optional(), base64: z.string().optional(),
+      mime_type: z.string().max(128).optional(),
+    }).strict()).min(1).max(10),
+    chooser: z.boolean().optional(),
+  }, '直接定位 input[type=file]（可隐藏），或用 chooser=true 定位打开文件选择器的按钮。files 每项传 name 和 text 或 base64，只有 name 时从本会话 upload_dir 读取。总计最多 16 MiB。选中后核对页面是否仍需提交。',
+  (pod, page, loc, a) => upload(pod, page, loc, a.files, a.chooser, a.timeout_ms ?? 15000));
+
+  transfer('download', {}, '直接传 ref 或 selector 等定位下载按钮或链接，工具点击一次并等待下载。返回原名、大小、SHA-256、服务端路径和归档接口。不要先点 browser_click。超时先核对页面，避免重复提交。',
+    (pod, page, loc, a) => download(pod, page, loc, a.timeout_ms ?? 30000));
 
   driverTool(
     'browser_type',
@@ -299,21 +407,22 @@ export function buildMcpServer() {
         selector: z.string().optional(),
         role: z.string().optional(),
         name: z.string().optional(),
+        ref: REF,
+        observe: OBSERVE,
         text_value: z.string().describe('要输入的内容'),
         index: z.number().optional(),
         submit: z.boolean().optional().describe('输入后是否按回车'),
       },
     },
-    guard(async ({ session_id, selector, role, name, text_value, index, submit }) => {
+    guard(async ({ session_id, ref, selector, role, name, text_value, index, submit, observe: after }) => {
       const { pod, page } = await pageOf(session_id);
-      return run(pod, async () => {
-        const loc = resolveLocator(page, { selector, role, name, index });
-        await loc.fill('', { timeout: 15_000 }).catch(() => {});
-        await loc.type(text_value, { delay: 15, timeout: 20_000 });
+      return act(pod, async () => {
+        const loc = await resolveLocator(pod, page, { ref, selector, role, name, index });
+        await loc.fill(text_value, { timeout: 20_000 });
         if (submit) await page.keyboard.press('Enter');
-        P.recordEvent(pod, 'type', `${selector || role || ''} ← ${submit ? '[submit] ' : ''}${text_value.slice(0, 60)}`);
-        return ok({ typed: true, submitted: !!submit, url: page.url() });
-      });
+        P.recordEvent(pod, 'type', `${ref || selector || role || ''} ← ${submit ? '[submit] ' : ''}[${text_value.length} 字符]`);
+        return ok({ typed: true, submitted: !!submit, url: redactUrlSecrets(page.url()) });
+      }, after);
     }),
   );
 
@@ -322,15 +431,15 @@ export function buildMcpServer() {
     {
       title: '按键',
       description: '发送按键，例如 Enter、Escape、PageDown、Control+A。',
-      inputSchema: { session_id: SESSION, key: z.string() },
+      inputSchema: { session_id: SESSION, observe: OBSERVE, key: z.string() },
     },
-    guard(async ({ session_id, key }) => {
+    guard(async ({ session_id, key, observe: after }) => {
       const { pod, page } = await pageOf(session_id);
-      return run(pod, async () => {
+      return act(pod, async () => {
         await page.keyboard.press(key);
         P.recordEvent(pod, 'press', key);
-        return ok({ pressed: key, url: page.url() });
-      });
+        return ok({ pressed: key, url: redactUrlSecrets(page.url()) });
+      }, after);
     }),
   );
 
@@ -338,19 +447,28 @@ export function buildMcpServer() {
     'browser_eval',
     {
       title: '在页面里执行 JS',
-      description: '在页面上下文执行一段表达式并返回 JSON 结果。用于读取 localStorage、计算元素数量、取接口数据等。',
+      description: '在页面执行表达式，等待 Promise（最多 15 秒），只返回必要的非敏感 JSON 结果。超时不代表副作用已取消。',
       inputSchema: { session_id: SESSION, expression: z.string() },
     },
     guard(async ({ session_id, expression }) => {
       const { pod, page } = await pageOf(session_id);
-      return run(pod, async () => {
-        const value = await page.evaluate((src) => {
-          // eslint-disable-next-line no-eval
-          const v = eval(src);
-          return v === undefined ? null : JSON.parse(JSON.stringify(v ?? null));
+      return act(pod, async () => {
+        const value = await page.evaluate(async (src) => {
+          let timer;
+          try {
+            const value = await Promise.race([
+              eval(src),
+              new Promise((_, reject) => {
+                timer = setTimeout(() => reject(new Error('表达式等待超时，请先核对结果')), 15000);
+              }),
+            ]);
+            return value === undefined ? null : JSON.parse(JSON.stringify(value));
+          } finally {
+            clearTimeout(timer);
+          }
         }, expression);
-        P.recordEvent(pod, 'eval', expression.slice(0, 120));
-        return ok({ url: page.url(), result: value });
+        P.recordEvent(pod, 'eval', `[${expression.length} 字符]`);
+        return ok({ url: redactUrlSecrets(page.url()), result: value });
       });
     }),
   );
@@ -359,25 +477,42 @@ export function buildMcpServer() {
     'browser_wait',
     {
       title: '等待',
-      description: '等待若干毫秒，或等待某个元素出现/消失（配合异步渲染的页面）。',
+      description: '等待指定时长、元素状态、可见文本或人工交还。until_resumed=true 时等待不占用浏览器，交还后重新快照核实进度再继续。',
       inputSchema: {
         session_id: SESSION,
+        until_resumed: z.boolean().optional().describe('等待人工交还，默认 20 秒，最长 30 秒。resumed=false 表示仍暂停，请勿执行页面操作'),
         ms: z.number().optional().describe('等待毫秒数，默认 1000'),
         selector: z.string().optional(),
+        text: z.string().min(1).optional().describe('等待该文本在 selector 范围内出现，默认全页'),
+        timeout_ms: z.number().int().min(1).max(120000).optional(),
+        observe: OBSERVE,
         state: z.enum(['attached', 'detached', 'visible', 'hidden']).optional(),
       },
     },
-    guard(async ({ session_id, ms, selector, state }) => {
+    guard(async ({ session_id, ms, selector, state, text, timeout_ms, until_resumed, observe: after }) => {
+      if (until_resumed) {
+        const pod = P.getPod(session_id);
+        if (await P.waitForResume(pod, ms ?? 20000)) {
+          return P.withPod(pod, async () => {
+            const access = await checkAccess(pod);
+            return ok({ session_id, resumed: !pod.handoff, access, handoff: pod.handoff,
+              next: pod.handoff ? '仍需人工处理' : '重新 browser_snapshot 核实当前进度，再继续验证' });
+          });
+        }
+        return ok({ session_id, resumed: false, manual: !!pod.manual, handoff: pod.handoff, live_view_url: P.liveViewUrl(pod) });
+      }
       const { pod, page } = await pageOf(session_id);
       return run(pod, async () => {
-        if (selector) {
-          await page.waitForSelector(selector, { state: state || 'visible', timeout: 30_000 });
-          return ok({ waited: 'selector', selector, state: state || 'visible' });
+        if (text || selector) {
+          const target = text ? (selector ? page.locator(selector).filter({ hasText: text }) : page.getByText(text))
+            : page.locator(selector);
+          await target.first().waitFor({ state: state || 'visible', timeout: timeout_ms ?? 30000 });
+          return ok({ waited: text ? 'text' : 'selector', selector, state: state || 'visible' });
         }
         const waitMs = Math.min(ms || 1000, 120_000);
         await page.waitForTimeout(waitMs);
-        return ok({ waited_ms: waitMs, url: page.url() });
-      });
+        return ok({ waited_ms: waitMs, url: redactUrlSecrets(page.url()) });
+      }, { after });
     }),
   );
 
@@ -408,24 +543,27 @@ export function buildMcpServer() {
     },
     guard(async ({ session_id, limit }) => {
       const pod = P.getPod(session_id);
-      return ok({ url: pod.url, issues: pod.netErrors.slice(-(limit || 50)) });
+      const issues = pod.netErrors.slice(-(limit || 50)).map(item => {
+        const access = item.kind === 'http' ? classify(item) : navigationIssue(item.error);
+        return access ? { ...item, access } : item;
+      });
+      return ok({ url: pod.url, issues });
     }),
   );
 
-  server.registerTool(
+  register(
     'browser_artifacts',
     {
-      title: '列出录像与 trace（复盘用）',
+      title: '列出下载文件、录像与 trace',
       description:
-        '列出最近的会话归档：每个会话都有 webm 录像和 Playwright trace.zip，可下载到本地用 npx playwright show-trace 打开。可按 session_id 只看某个会话。',
+        '列出最近的会话归档，包括 browser_download 保存的文件。启用录制时可获取 webm 录像和 Playwright trace.zip，可下载到本地用 npx playwright show-trace 打开。可按 session_id 只看某个会话。',
       inputSchema: {
         session_id: z.string().optional().describe('只看这个会话的产物'),
         limit: z.number().optional().describe('默认 20'),
       },
     },
     guard(async ({ session_id, limit }) => {
-      const all = await P.listArtifacts(limit || 20);
-      const list = session_id ? all.filter((a) => a.id === session_id) : all;
+      const list = await P.listArtifacts(limit || 20, session_id);
       return ok({
         count: list.length,
         hint: 'trace 用 `npx playwright show-trace <文件>` 打开；video.webm 可直接播放',
@@ -445,25 +583,36 @@ export function buildMcpServer() {
     }),
   );
 
-  server.registerTool(
+  register(
     'browser_view',
     {
       title: '拿到人可看的实时画面地址',
       description:
-        '返回该会话的 noVNC 实时画面地址和看板地址。把这个链接发给用户，用户就能在浏览器里看到这个 agent 正在操作什么（可交互、可接管）。',
-      inputSchema: { session_id: SESSION },
+        '返回看板和可用的实时画面链接，支持本机页面接管或容器 noVNC。',
+      inputSchema: {
+        session_id: SESSION,
+        request_help: z.boolean().optional().describe('本机托管会话遇到未识别的扫码、单点登录等情况时主动暂停并请求人工接管'),
+      },
     },
-    guard(async ({ session_id }) => {
+    guard(async ({ session_id, request_help }) => {
       const pod = P.getPod(session_id);
+      if (request_help && !pod.manual && !pod.handoff) {
+        await P.withPod(pod, () => P.requestHandoff(pod, {
+          kind: 'manual', message: 'Agent 请求人工协助，请打开实时画面。', needs_human: true,
+        }));
+      }
       const info = await P.describePod(pod);
       return ok({
         session_id,
         live_view_url: info.live_view_url,
         dashboard_url: info.dashboard_url,
-        note: 'live_view_url 是这项会话独占的虚拟桌面（1440x900），不是用户的真实桌面。',
+        manual: info.manual,
+        handoff: info.handoff,
+        note: info.takeover ? '打开实时页可观看或接管。交还控制后再继续操作。' : info.live_view_url ? '打开实时画面可接管虚拟桌面。' : '当前会话没有 noVNC，请在看板查看缩略图。',
       });
     }),
   );
 
-  return server;
+  return tools;
 }
+const definitions = defineTools();

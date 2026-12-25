@@ -37,3 +37,32 @@ test('PODS_MAX / POD_IDLE_TTL_MIN 解析为数字', () => {
   assert.equal(config.maxPods, 3);
   assert.equal(config.idleTtlMs, 7 * 60_000);
 });
+
+test('原生模式使用本机 Chrome，默认关闭虚拟桌面和录制', () => {
+  const config = childConfig({
+    BROWSER_RUNTIME: 'native', DATA_DIR: '', BROWSER_CHANNEL: '', VNC_ENABLED: '1',
+    RECORD_VIDEO: '', RECORD_TRACE: '', NATIVE_HEADLESS: '', MCP_DRIVER_TOOLS: '',
+    PODS_MAX: '', POD_IDLE_TTL_MIN: '',
+  });
+  assert.equal(config.native, true);
+  assert.equal(config.headless, true);
+  assert.equal(config.driverTools, true);
+  assert.equal(config.browserChannel, 'chrome');
+  assert.equal(config.vncEnabled, false);
+  assert.equal(config.recordVideo, false);
+  assert.equal(config.recordTrace, false);
+  assert.equal(config.dataDir, path.resolve(here, '../data/native'));
+  assert.equal(config.idleTtlMs, 900000);
+  assert.equal(config.maxPods, 3);
+});
+
+test('原生模式可以按需开启窗口和 Trace，容器默认配置独立', () => {
+  const visible = childConfig({ BROWSER_RUNTIME: 'native', NATIVE_HEADLESS: '0', RECORD_TRACE: '1' });
+  assert.equal(visible.headless, false);
+  assert.equal(visible.recordTrace, true);
+  const container = childConfig({ BROWSER_RUNTIME: '', DATA_DIR: '', VNC_ENABLED: '', RECORD_VIDEO: '' });
+  assert.equal(container.native, false);
+  assert.equal(container.dataDir, '/data');
+  assert.equal(container.vncEnabled, true);
+  assert.equal(container.recordVideo, true);
+});

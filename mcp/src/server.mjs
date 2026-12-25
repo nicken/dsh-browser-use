@@ -2,14 +2,13 @@ import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
-import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
-import { buildMcpServer } from './mcp.mjs';
+
 import * as P from './pods.mjs';
+import { liveStream, handleControl, driver } from './live.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.LISTEN_PORT || 8787);
-const HOST = process.env.LISTEN_HOST || '127.0.0.1';
+const HOST = P.config.native ? '127.0.0.1' : process.env.LISTEN_HOST || '127.0.0.1';
 const TOKEN = process.env.MCP_TOKEN || '';
 const DASHBOARD = path.join(__dirname, 'dashboard.html');
 
@@ -54,13 +53,20 @@ function serveFile(req, res, filePath, name) {
   } catch {
     return json(res, 404, { error: '文件不存在' });
   }
+  if (!stat.isFile()) return json(res, 404, { error: '文件不存在' });
   const total = stat.size;
+  const download = name.startsWith('download-') && ext === '.bin';
+  if (download) {
+    res.setHeader('content-disposition', 'attachment; filename="' + name + '"');
+    res.setHeader('x-content-type-options', 'nosniff');
+  }
   const range = req.headers.range;
   if (range && /^bytes=/.test(range)) {
-    const [startRaw, endRaw] = range.replace('bytes=', '').split('-');
-    const start = startRaw ? Number(startRaw) : 0;
-    const end = endRaw ? Math.min(Number(endRaw), total - 1) : total - 1;
-    if (Number.isNaN(start) || start >= total) {
+    const match = /^bytes=(\d*)-(\d*)$/.exec(range);
+    const [, first, last] = match || [];
+    const start = first ? Number(first) : Math.max(0, total - Number(last));
+    const end = first && last ? Math.min(Number(last), total - 1) : total - 1;
+    if (!Number.isSafeInteger(start) || start > end) {
       res.writeHead(416, { 'content-range': `bytes */${total}` });
       return res.end();
     }
@@ -71,16 +77,23 @@ function serveFile(req, res, filePath, name) {
       'accept-ranges': 'bytes',
       'cache-control': 'no-store',
     });
-    return fs.createReadStream(filePath, { start, end }).pipe(res);
+    return streamFile(res, filePath, { start, end });
   }
   res.writeHead(200, {
     'content-type': type,
     'content-length': total,
     'accept-ranges': 'bytes',
-    'content-disposition': ext === '.zip' ? `attachment; filename="${name}"` : 'inline',
+    'content-disposition': download || ext === '.zip' ? `attachment; filename="${name}"` : 'inline',
     'cache-control': 'no-store',
   });
-  return fs.createReadStream(filePath).pipe(res);
+  return streamFile(res, filePath);
+}
+
+function streamFile(res, filePath, range) {
+  const stream = fs.createReadStream(filePath, range);
+  stream.on('error', () => res.destroy());
+  res.on('close', () => stream.destroy());
+  return stream.pipe(res);
 }
 
 function readBody(req, limit = 32 * 1024 * 1024) {
@@ -137,6 +150,9 @@ async function handleMcp(req, res) {
     /* ignore */
   }
 
+  const [{ StreamableHTTPServerTransport }, { buildMcpServer }] = await Promise.all([
+    import('@modelcontextprotocol/sdk/server/streamableHttp.js'), import('./mcp.mjs'),
+  ]);
   const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
   const mcp = buildMcpServer();
   res.on('close', () => {
@@ -153,10 +169,17 @@ async function handleMcp(req, res) {
 }
 
 const server = http.createServer(async (req, res) => {
-  const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
-  const p = url.pathname;
-
   try {
+    // Native sessions run as the local user. Only serve the local dashboard and clients.
+    if (P.config.native) {
+      const host = req.headers.host;
+      const local = host === `127.0.0.1:${PORT}` || host === `localhost:${PORT}`;
+      if (!local || (req.headers.origin && req.headers.origin !== `http://${host}`)) {
+        return json(res, 403, { error: 'local_only' });
+      }
+    }
+    const url = new URL(req.url, 'http://localhost');
+    const p = url.pathname;
     if (p === '/healthz') return json(res, 200, { ok: true, ...P.counts(), uptime_s: Math.round(process.uptime()) });
 
     // 鉴权放在所有业务路由之前：MCP_TOKEN 设置后 /mcp 与 /api 都必须带 Bearer。
@@ -164,6 +187,27 @@ const server = http.createServer(async (req, res) => {
     if (!authorized(req)) return json(res, 401, { error: 'unauthorized' });
 
     if (p === '/mcp') return await handleMcp(req, res);
+
+    const live = P.config.native && p.match(/^\/live\/(pod-[\w-]+)(?:\/(stream|control|driver))?$/);
+    if (live) {
+      const pod = P.getPod(live[1], { touch: false });
+      const action = live[2];
+      if (pod.external || pod.state !== 'ready') return json(res, 409, { error: '会话未就绪' });
+      if (!action && req.method === 'GET') {
+        return send(res, 200, fs.readFileSync(path.join(__dirname, 'live.html')), {
+          'content-type': 'text/html; charset=utf-8', 'x-frame-options': 'DENY',
+          'referrer-policy': 'no-referrer',
+          'content-security-policy': "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'self'; frame-ancestors 'none'",
+        });
+      }
+      if (action === 'stream' && req.method === 'GET') return liveStream(pod, res);
+      if (req.method === 'POST' && req.headers['content-type']?.startsWith('application/json')) {
+        const body = JSON.parse((await readBody(req, 65536)).toString());
+        if (action === 'control') return json(res, 200, await handleControl(pod, body, req.headers['x-viewer']));
+        if (action === 'driver') return json(res, 200, driver(pod, body));
+      }
+      return json(res, 405, { error: 'method_not_allowed' });
+    }
 
     if (p === '/' || p === '/index.html') {
       const html = fs.readFileSync(DASHBOARD, 'utf8');
@@ -198,7 +242,10 @@ table{margin-top:18px;border-collapse:collapse}td,th{border:1px solid #ddd;paddi
       return json(res, 200, {
         ...P.counts(),
         idle_ttl_min: Math.round(P.config.idleTtlMs / 60000),
-        lifecycle: 'caller', // 浏览器生命周期由调用方（browserctl / REST）管理
+        lifecycle: 'caller',
+        driver_tools: P.config.driverTools,
+        headless: P.config.headless,
+        recording: { video: P.config.recordVideo, trace: P.config.recordTrace },
         viewport: { width: P.config.viewportW, height: P.config.viewportH },
         public_host: P.config.publicHost,
         mcp_endpoint: `http://${HOST}:${PORT}/mcp`,
@@ -206,7 +253,7 @@ table{margin-top:18px;border-collapse:collapse}td,th{border:1px solid #ddd;paddi
       });
     }
 
-    // ---- 生命周期 API（由调用方/agent 自己管，服务端不自动回收）----
+    // ---- 生命周期 API----
     if (p === '/api/pods' && req.method === 'GET') {
       return json(res, 200, { ...P.counts(), browsers: await P.listPods() });
     }
@@ -217,13 +264,16 @@ table{margin-top:18px;border-collapse:collapse}td,th{border:1px solid #ddd;paddi
         label: body.label,
         owner: body.owner,
         profileKey: body.profile,
+        siteUrl: body.site_url,
+        restoreSession: body.restore_session,
         ttlMinutes: body.ttl_minutes,
+        ignoreCertErrors: body.ignore_cert_errors,
       });
       return json(res, 201, await P.describePod(pod));
     }
     const pm = p.match(/^\/api\/pods\/([^/]+)$/);
     if (pm && req.method === 'DELETE') {
-      const out = await P.stopBrowser(decodeURIComponent(pm[1]), req.query?.get?.('reason') || '调用方主动停止');
+      const out = await P.stopBrowser(decodeURIComponent(pm[1]), url.searchParams.get('reason') || '调用方主动停止');
       return json(res, 200, out);
     }
     if (p === '/api/gc' && req.method === 'POST') {
@@ -257,7 +307,7 @@ table{margin-top:18px;border-collapse:collapse}td,th{border:1px solid #ddd;paddi
     if (m) {
       const id = decodeURIComponent(m[1]);
       const action = m[2];
-      const pod = P.getPod(id);
+      const pod = P.getPod(id, { touch: false });
 
       if (!action && req.method === 'GET') {
         return json(res, 200, await P.describePod(pod, { withEvents: 40 }));
@@ -281,7 +331,9 @@ table{margin-top:18px;border-collapse:collapse}td,th{border:1px solid #ddd;paddi
     return json(res, 404, { error: 'not_found', path: p });
   } catch (err) {
     const msg = String(err?.message || err);
-    const code = /不存在/.test(msg) ? 404 : 500;
+    if (err.code === 'pod_not_found' && !res.headersSent) return json(res, 404, { error: msg, code: err.code });
+    const code = err.status === 409 ? 409 : err instanceof SyntaxError || err instanceof RangeError || err instanceof URIError ? 400
+      : /不存在/.test(msg) ? 404 : /已达上限|占用|正在启动|没有空闲槽位/.test(msg) ? 409 : 500;
     if (!res.headersSent) json(res, code, { error: msg });
     else res.end();
   }
@@ -291,6 +343,7 @@ server.requestTimeout = 0;
 server.headersTimeout = 65_000;
 
 server.listen(PORT, HOST, () => {
+  log(`运行模式 ${P.config.native ? (P.config.headless ? 'native/headless' : 'native/visible') : 'xvfb'}`);
   log(`监听 http://${HOST}:${PORT}`);
   log(`看板   http://${HOST}:${PORT}/`);
   log(`MCP    http://${HOST}:${PORT}/mcp`);
