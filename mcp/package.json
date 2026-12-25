@@ -40,12 +40,13 @@
   "scripts": {
     "start": "node src/server.mjs",
     "start:native": "node --optimize-for-size src/server.mjs --native",
+    "native": "sh scripts/native-mac.sh",
     "native:up": "sh scripts/native-mac.sh start",
     "native:down": "sh scripts/native-mac.sh stop",
     "test:native": "BROWSER_RUNTIME=native npm test -- tests/handoff.test.mjs",
     "smoke": "node scripts/smoke.mjs",
-    "test": "node --test tests/files.test.mjs tests/access.test.mjs tests/observations.test.mjs tests/config.test.mjs tests/auth.test.mjs tests/lifecycle.test.mjs tests/cert-ignore.test.mjs",
-    "test:unit": "node --test tests/files.test.mjs tests/access.test.mjs tests/observations.test.mjs tests/config.test.mjs tests/auth.test.mjs tests/lifecycle.test.mjs",
+    "test": "node --test tests/native-mac.test.mjs tests/files.test.mjs tests/access.test.mjs tests/observations.test.mjs tests/config.test.mjs tests/auth.test.mjs tests/lifecycle.test.mjs tests/cert-ignore.test.mjs",
+    "test:unit": "node --test tests/native-mac.test.mjs tests/files.test.mjs tests/access.test.mjs tests/observations.test.mjs tests/config.test.mjs tests/auth.test.mjs tests/lifecycle.test.mjs",
     "test:cert": "node --test tests/cert-ignore.test.mjs"
   },
   "dependencies": {

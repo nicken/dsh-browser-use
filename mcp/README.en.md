@@ -10,9 +10,14 @@ overview; the deep architecture and security notes live in the repository's
 
 ## Native Chrome on macOS
 
-Install Google Chrome and Node.js 22+, then run `cd mcp && npm ci && npm run native:up`.
-The local MCP endpoint is `http://127.0.0.1:8787/mcp`. Stop with `npm run native:down`.
-The background job lasts for this macOS login session. For a foreground process use
+Install Google Chrome and Node.js 22+, then run `cd mcp && npm ci`.
+Use `npm run native -- install` to start now and at each login, or `npm run native -- start`
+for just this login if the LaunchAgent is not installed. The MCP endpoint is
+`http://127.0.0.1:8787/mcp`. Use the same command with `status`, `doctor`, `logs -f`,
+`stop` or `restart`. Stop preserves the login setting. Use `uninstall` to stop and remove
+the login item while keeping local data. Close active sessions first. The aliases
+`native:up` and `native:down` still work. See the [local operations guide](docs/MACOS-OPERATIONS.md).
+For a foreground process use
 `npm run start:native`, or `NATIVE_HEADLESS=0 npm run start:native` for a visible window.
 Stop any existing service on the same ports first. Native mode uses separate profiles under
 `data/native/`, three slots and a 15-minute idle timeout. It has no container isolation or noVNC.
