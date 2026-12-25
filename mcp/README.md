@@ -12,10 +12,12 @@
 ```bash
 cd mcp
 npm ci --no-audit --no-fund
-npm run native:up
+npm run native -- install
+npm run native -- status
 ```
 
-- 后台任务仅在当前 macOS 登录会话运行。用 `npm run native:down` 停止，重新登录后可再执行 `npm run native:up`。日志在 `data/native/server.log`。
+- `install` 会立即启动并为当前用户开启登录自启。仅想在本次登录中试用时跳过安装，运行 `npm run native -- start`。
+- 统一入口为 `npm run native -- <命令>`。支持 `start`、`stop`、`restart`、`status`、`logs`、`doctor`、`install`、`uninstall`。停止保留自启，卸载取消自启并保留数据。旧命令 `native:up` 和 `native:down` 仍可用。详见 [macOS 本地运维手册](docs/MACOS-OPERATIONS.md)。
 - [看板](http://127.0.0.1:8787/) 提供实时画面、人工接管、截图和操作记录。[健康检查](http://127.0.0.1:8787/healthz) 中的 `runtime` 为 `native`。MCP 客户端使用 `http://127.0.0.1:8787/mcp`，默认开放 18 个工具。
 - 按需启动浏览器，默认无头，最多 3 个会话，空闲 15 分钟回收。每个会话使用独立配置目录。原生数据放在 `data/native/`，与容器历史分开。
 - 原生模式只监听本机，不提供 noVNC。没有容器隔离，适合可信的本地任务。录像和 Trace 默认关闭，保留会话元数据。无头模式支持在网页内接管。可见窗口模式会在本机显示独立 Chrome 窗口。
