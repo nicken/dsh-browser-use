@@ -308,15 +308,21 @@ async function writeCapabilityStore(store) {
 // ---------------------------------------------------------------------------
 
 const BROWSER_CANDIDATES = () => {
+  if (process.env.DSH_BROWSER_PATH) return [process.env.DSH_BROWSER_PATH]
+  if (process.platform === 'darwin') return [
+    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+    '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
+    '/Applications/Chromium.app/Contents/MacOS/Chromium',
+  ]
+  if (process.platform === 'linux') return ['/usr/bin/google-chrome', '/usr/bin/microsoft-edge', '/usr/bin/chromium', '/usr/bin/chromium-browser']
   const programFiles = process.env.ProgramFiles || 'C:\\Program Files'
   const programFilesX86 = process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)'
   return [
-    process.env.DSH_BROWSER_PATH,
     join(programFilesX86, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
     join(programFiles, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
     join(programFiles, 'Google', 'Chrome', 'Application', 'chrome.exe'),
     join(programFilesX86, 'Google', 'Chrome', 'Application', 'chrome.exe'),
-  ].filter((candidate) => typeof candidate === 'string' && candidate.length > 0)
+  ]
 }
 
 function browserExecutable() {
@@ -619,6 +625,7 @@ const ACT_READY_EXPRESSION = `(() => ({ url: location.href, title: document.titl
 // ---------------------------------------------------------------------------
 
 const instances = new Map()
+const pendingOpens = new Map()
 
 class BrowserInstance {
   constructor(sessionId) {
@@ -1158,11 +1165,15 @@ class BrowserInstance {
       // Ignore.
     }
     try {
-      if (this.child && this.child.exitCode === null) this.child.kill()
+      // Chrome flushes its profile after Browser.close. Wait before releasing the session.
+      const running = () => this.child?.pid && this.child.exitCode === null && this.child.signalCode === null
+      for (let i = 0; running() && i < 40; i++) await delay(25)
+      if (running()) this.child.kill()
+      for (let i = 0; running() && i < 20; i++) await delay(25)
     } catch {
       // Ignore.
     }
-    instances.delete(this.sessionId)
+    if (instances.get(this.sessionId) === this) instances.delete(this.sessionId)
   }
 }
 
@@ -1430,8 +1441,7 @@ function podError(code, message, guidance) {
   return error
 }
 
-async function podRequest(method, path, body) {
-  const config = podConfig()
+async function podRequest(method, path, body, config = podConfig()) {
   const headers = { accept: 'application/json' }
   if (body !== undefined) headers['content-type'] = 'application/json'
   if (config.token) headers.authorization = `Bearer ${config.token}`
@@ -1460,6 +1470,12 @@ async function podRequest(method, path, body) {
   } catch {
     payload = null
   }
+  if (response.status === 404 && path.endsWith('/driver') && payload?.code === 'pod_not_found') {
+    throw podError('pod_expired', 'The managed browser has closed.', 'Open a new session and observe it before acting.')
+  }
+  if (response.status === 409 && path.endsWith('/driver')) {
+    throw podError('pod_paused', payload?.error || 'The browser is under manual control.', 'Wait for the user to hand control back, then observe again.')
+  }
   if (!response.ok) {
     throw podError(
       'pod_refused',
@@ -1470,12 +1486,13 @@ async function podRequest(method, path, body) {
   return payload
 }
 
-async function closePodBestEffort(podId, reason) {
+async function closePodBestEffort(podId, reason, config) {
   if (!podId) return
   try {
-    await podRequest('DELETE', `/api/pods/${encodeURIComponent(podId)}?reason=${encodeURIComponent(reason || 'dsh close')}`)
+    await podRequest('DELETE', `/api/pods/${encodeURIComponent(podId)}?reason=${encodeURIComponent(reason || 'dsh close')}`, undefined, config)
+    return true
   } catch {
-    // The pod may be gone already; nothing to do.
+    return false
   }
 }
 
@@ -1489,9 +1506,8 @@ async function closeInstanceAndPod(instance, reason) {
   const podId = instance.pod?.id && instance.pod.keep !== true ? instance.pod.id : ''
   const mode = instance.mode
   await instance.close()
-  instances.delete(instance.sessionId)
-  if (podId) await closePodBestEffort(podId, reason)
-  return { podId, mode }
+  const archived = podId ? await closePodBestEffort(podId, reason, instance.pod.control) : false
+  return { podId, mode, archived }
 }
 
 /**
@@ -1499,9 +1515,9 @@ async function closeInstanceAndPod(instance, reason) {
  * networking. When the control plane itself is remote, rewrite the loopback
  * hostname to the pod host so the plugin attaches to the right machine.
  */
-function rewritePodEndpoint(raw) {
+function rewritePodEndpoint(raw, baseUrl) {
   try {
-    const pod = new URL(podConfig().url)
+    const pod = new URL(baseUrl)
     const target = new URL(raw)
     if (loopbackHost(target.hostname) && !loopbackHost(pod.hostname)) {
       target.hostname = pod.hostname
@@ -1571,31 +1587,82 @@ async function openBrowserAttached(sessionId, admittedUrl, cdpUrl) {
   }
 }
 
+// Native pods route input through CDP. Coordinate tool boundaries with the live viewer.
+async function withDriver(pod, tool, fn) {
+  if (!pod?.takeover) return fn()
+  const command = (op, id) => podRequest('POST', `/live/${encodeURIComponent(pod.id)}/driver`, { op, id }, pod.control)
+  let lease
+  try {
+    lease = await command('begin')
+    if (!lease?.id) throw new Error('The browser service did not reserve this session.')
+  } catch (error) {
+    if (error.podCode === 'pod_expired') {
+      // The service confirmed this exact pod is gone. Never detach on transport errors.
+      const stale = [...instances.values()].find(instance => instance.pod === pod)
+      if (stale) await stale.close()
+    }
+    return refusal(tool, error.podCode || 'pod_unavailable', messageOf(error), error.podGuidance || 'Check the browser service before retrying.')
+  }
+  const timer = setInterval(() => command('heartbeat', lease.id).catch(() => {}), 15000)
+  timer.unref?.()
+  try {
+    return await fn(lease.revision)
+  } finally {
+    clearInterval(timer)
+    await command('end', lease.id).catch(() => {})
+  }
+}
+
+function guardedTool(tool, run) {
+  return async (ctx, exec, args) => {
+    const instance = instances.get(sessionIdOf(exec?.agent))
+    if (!instance?.pod?.takeover || (tool === 'browser_session' && args?.action === 'pause')) return run(ctx, exec, args)
+    const result = await withDriver(instance.pod, tool, (revision) => {
+      if (revision !== instance.pod.revision) {
+        instance.lastObservationAt = 0
+        instance.pod.revision = revision
+      }
+      return run(ctx, exec, args)
+    })
+    // Only an explicit open may replace an expired session. Never replay a write.
+    if (tool === 'browser_open' && result?.code === 'pod_expired') return run(ctx, exec, args)
+    return result
+  }
+}
+
 async function openBrowserInPod(sessionId, admittedUrl) {
   const config = podConfig()
   let created = null
+  let instance = null
   try {
     created = await podRequest('POST', '/api/pods', {
       label: podLabelFor(sessionId),
       owner: 'dsh-browser-use',
       ...(config.profile ? { profile: config.profile } : {}),
       ...(config.ttlMinutes ? { ttl_minutes: config.ttlMinutes } : {}),
-    })
-    const cdpUrl = rewritePodEndpoint(String(created?.cdp_url || ''))
+    }, config)
+    const cdpUrl = rewritePodEndpoint(String(created?.cdp_url || ''), config.url)
     if (!cdpUrl) throw podError('pod_attach_failed', 'browser-pods did not return cdp_url.', 'Check the browser-pods version and logs.')
-    const instance = await instanceFor(sessionId, {
+    instance = await instanceFor(sessionId, {
       create: true,
       attachUrl: cdpUrl,
       pod: {
         id: String(created?.id || ''),
-        liveViewUrl: rewritePodEndpoint(String(created?.live_view_url || '')),
-        baseUrl: config.url,
+        liveViewUrl: rewritePodEndpoint(String(created?.live_view_url || ''), config.url),
+        // Keep cleanup bound to the original control plane even if settings change.
+        control: config,
+        takeover: created.takeover === true,
+        revision: 0,
         keep: config.keep,
       },
     })
     if (instance && instance.error) throw podError('pod_refused', `At most ${MAX_INSTANCES} browsers may be open at once.`, 'Close another conversation browser.')
-    const meta = await instance.navigate(admittedUrl)
-    await instance.page('Page.bringToFront').catch(() => {})
+    const meta = await withDriver(instance.pod, 'browser_open', async () => {
+      const result = await instance.navigate(admittedUrl)
+      await instance.page('Page.bringToFront').catch(() => {})
+      return result
+    })
+    if (meta.ok === false) return meta
     return {
       ok: true,
       tool: 'browser_open',
@@ -1607,13 +1674,29 @@ async function openBrowserInPod(sessionId, admittedUrl) {
       pod: { id: instance.pod?.id || '', live_view_url: instance.pod?.liveViewUrl || '' },
     }
   } catch (error) {
-    if (created?.id) await closePodBestEffort(created.id, 'dsh-browser-use open failed')
+    if (instance?.pod?.control === config) await instance.close().catch(() => {})
+    if (created?.id) await closePodBestEffort(created.id, 'dsh-browser-use open failed', config)
     const code = error?.podCode || 'pod_attach_failed'
     return refusal('browser_open', code, messageOf(error).slice(0, 400), error?.podGuidance || 'Retry, or set DSH_BROWSER_ENGINE=local to use a local browser.')
   }
 }
 
+// Serialize only opens in the same conversation to avoid allocating two pods.
 async function browserOpen(ctx, exec, args) {
+  const key = sessionIdOf(exec?.agent)
+  const previous = pendingOpens.get(key) ?? Promise.resolve()
+  const run = previous.catch(() => {}).then(() => guardedOpen(ctx, exec, args))
+  pendingOpens.set(key, run)
+  try {
+    return await run
+  } finally {
+    if (pendingOpens.get(key) === run) pendingOpens.delete(key)
+  }
+}
+
+const guardedOpen = guardedTool('browser_open', openForSession)
+
+async function openForSession(ctx, exec, args) {
   const sessionId = sessionIdOf(exec?.agent)
   if (!sessionId) return refusal('browser_open', 'no_session', 'browser_open was called without a conversation.', 'Call it from a conversation.')
   const paused = pausedRefusal('browser_open')
@@ -1662,7 +1745,8 @@ async function browserOpen(ctx, exec, args) {
   if (engine !== 'local') {
     const attempt = await openBrowserInPod(sessionId, admitted.url)
     if (attempt.ok) return attempt
-    if (engine === 'pod') return attempt
+    // Do not fall back to an unguarded local action after acquiring a pod.
+    if (engine === 'pod' || attempt.code === 'pod_paused' || attempt.code === 'pod_expired' || instances.has(sessionId)) return attempt
     // engine=auto: fall through to a local browser and say so in the result.
     engineNote = `pod engine unavailable (${attempt.code}); used the local browser`
   }
@@ -1697,7 +1781,9 @@ async function browserOpen(ctx, exec, args) {
   }
 }
 
-async function browserObserve(ctx, exec, args) {
+const browserObserve = guardedTool('browser_observe', runBrowserObserve)
+
+async function runBrowserObserve(ctx, exec, args) {
   const sessionId = sessionIdOf(exec?.agent)
   const paused = pausedRefusal('browser_observe')
   if (paused) return paused
@@ -1760,7 +1846,9 @@ async function browserObserve(ctx, exec, args) {
   }
 }
 
-async function browserAct(ctx, exec, args) {
+const browserAct = guardedTool('browser_act', runBrowserAct)
+
+async function runBrowserAct(ctx, exec, args) {
   const sessionId = sessionIdOf(exec?.agent)
   const paused = pausedRefusal('browser_act')
   if (paused) return paused
@@ -1972,7 +2060,9 @@ async function requestApproval(ctx, exec, args, risk) {
     : 'Ask the user to approve it explicitly, or perform the action themselves.', { risk: risk.level })
 }
 
-async function browserRead(ctx, exec, args) {
+const browserRead = guardedTool('browser_read', runBrowserRead)
+
+async function runBrowserRead(ctx, exec, args) {
   const sessionId = sessionIdOf(exec?.agent)
   const paused = pausedRefusal('browser_read')
   if (paused) return paused
@@ -2029,7 +2119,9 @@ async function browserRead(ctx, exec, args) {
   }
 }
 
-async function browserSession(ctx, exec, args) {
+const browserSession = guardedTool('browser_session', runBrowserSession)
+
+async function runBrowserSession(ctx, exec, args) {
   const sessionId = sessionIdOf(exec?.agent)
   const action = typeof args?.action === 'string' ? args.action : 'status'
   if (!['status', 'close', 'reset', 'tabs', 'switch', 'show', 'pause'].includes(action)) {
@@ -2163,7 +2255,10 @@ async function browserSession(ctx, exec, args) {
   }
   const podWasKept = instance.pod?.keep === true
   const podId = podWasKept ? '' : instance.pod?.id || ''
-  const { mode } = await closeInstanceAndPod(instance, 'closed from DSH browser_session')
+  const { mode, archived } = await closeInstanceAndPod(instance, 'closed from DSH browser_session')
+  if (podId && !archived) {
+    return refusal('browser_session', 'pod_close_failed', 'Detached, but the pod service did not confirm closure.', 'Check the original browser-pods dashboard.', { pod: { id: podId, closed: false } })
+  }
   return {
     ok: true,
     tool: 'browser_session',
@@ -2181,7 +2276,9 @@ async function browserSession(ctx, exec, args) {
   }
 }
 
-async function browserEvidence(ctx, exec, args) {
+const browserEvidence = guardedTool('browser_evidence', runBrowserEvidence)
+
+async function runBrowserEvidence(ctx, exec, args) {
   const sessionId = sessionIdOf(exec?.agent)
   const instance = sessionId ? await instanceFor(sessionId, { create: false }) : null
   if (!instance) return refusal('browser_evidence', 'no_session', 'No browser is open for this conversation.', 'Call browser_open first.')
@@ -2995,7 +3092,7 @@ export function apply(ctx) {
     const timer = setInterval(() => {
       for (const [sessionId, instance] of instances) {
         if (Date.now() - instance.lastUsedAt <= IDLE_CLOSE_MS) continue
-        void closeInstanceAndPod(instance, 'idle timeout').catch(() => {})
+        void withDriver(instance.pod, 'browser_session', () => closeInstanceAndPod(instance, 'idle timeout')).catch(() => {})
       }
     }, IDLE_SWEEP_MS)
     return () => {

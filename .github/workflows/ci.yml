@@ -103,5 +103,21 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Build browser-pods image
-        run: docker build -t browser-pods:ci ./mcp
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Start browser-pods and test real Chromium sessions
+        working-directory: mcp
+        env:
+          PODS_CPUS: "2"
+          PODS_MEMORY: 5g
+          PODS_MAX: "3"
+        run: |
+          mkdir -p data
+          export PODS_UID="$(id -u)" PODS_GID="$(id -g)"
+          trap 'docker compose down' EXIT
+          docker compose up -d --build --wait
+          node scripts/smoke.mjs
+          node scripts/interact-test.mjs
+          DSH_LIVE_TEST=1 node --test ../tests/pod.live.test.mjs

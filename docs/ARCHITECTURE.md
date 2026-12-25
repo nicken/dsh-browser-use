@@ -101,8 +101,8 @@ Startup (`BrowserInstance.start`):
 
 1. Compute `$DSH_HOME/browser-use/profiles/<sessionId>` and remove stale `DevToolsActivePort`,
    `SingletonLock`, `SingletonCookie`, `SingletonSocket` left by a previous crash.
-2. Resolve the executable: `DSH_BROWSER_PATH`, then Edge/Chrome under `ProgramFiles` and
-   `ProgramFiles(x86)` (Windows install locations).
+2. Use `DSH_BROWSER_PATH` when set. Otherwise search standard browser installation paths
+   on Windows, macOS or Linux.
 3. Spawn the browser with `--remote-debugging-port=0` (OS-assigned port), the per-session
    `--user-data-dir`, no first-run/default-check/background-networking/sync/component-update,
    `--window-size=1360,900`, `--new-window`, `about:blank`. If `DSH_BROWSER_NO_SANDBOX=1`, it also
@@ -367,14 +367,17 @@ On failure the pod is destroyed immediately, so no half-started process remains.
 6. Delete the pod, release its slot and profile lock; delete the pod directory for anonymous
    profiles, and named profiles too unless `KEEP_PROFILES=1`.
 
-Idle reclamation: `startSweeper()` runs every 15 s when `POD_IDLE_TTL_MIN > 0`, and destroys pods
-that are `ready` and whose `lastUsedAt` is older than the TTL. Any tool call through `getPod`/`run`
-refreshes `lastUsedAt`, and `recordEvent` also refreshes it; a pod being operated on is therefore
-not reclaimed.
+The idle sweep runs every 15 seconds and respects each pod's timeout. Pending actions, active
+manual control and active plugin leases prevent reclamation. Read-only dashboard polling leaves
+the deadline unchanged. When the service confirms a pod has gone away, the plugin detaches and
+allows an explicit open to create a replacement. It never replays the old page action.
 
 ### 2.3 Profiles
 
-- No `profile` argument → profile directory inside the pod directory, deleted on close.
+- `site_url` selects a directory under `sites/` keyed by the entry origin. Native mode can also
+  restore matching temporary session cookies from memory for up to one hour. See the
+  [native session guide](../mcp/README.en.md#native-chrome-on-macos).
+- No `profile` or `site_url` argument → profile directory inside the pod directory, deleted on close.
 - `profile: "shop"` → `data/profiles/shop` (sanitised), reused across sessions to keep login state;
   only one live pod may hold a named profile at a time. Named profiles are kept when
   `KEEP_PROFILES=1` (the default).
@@ -407,11 +410,11 @@ multiple agents sharing one session cannot interleave page operations. Console l
 - Supply tools (always): `browser_open`, `browser_list`, `browser_close`, `browser_view`,
   `browser_artifacts`.
 - Driver tools (only when `MCP_DRIVER_TOOLS=1`): `browser_navigate`, `browser_snapshot`,
-  `browser_screenshot`, `browser_text`, `browser_click`, `browser_type`, `browser_press`,
+  `browser_screenshot`, `browser_text`, `browser_click`, `browser_upload`, `browser_download`, `browser_type`, `browser_press`,
   `browser_eval`, `browser_wait`, `browser_console`, `browser_network`.
 
-Note the code default for `MCP_DRIVER_TOOLS` is `0` (supply-only); `docker-compose.yml` sets it to
-`1`, which is the configuration the 16-tool documentation describes.
+Native mode and Compose enable all 18 tools by default. The standalone Xvfb server defaults to
+supply-only mode (`MCP_DRIVER_TOOLS=0`).
 
 Certificate failures during `browser_navigate` are rewritten by `certificateHint` into an actionable
 message: if the pod has certificate checking enabled, the hint suggests retrying a **new** session
@@ -511,7 +514,7 @@ Both sides implement the same four-step loop; the names differ because the trans
 |---|---|---|
 | Open | `browser_open` | `browser_open` |
 | Observe | `browser_observe` (numbered refs, text, AX) | `browser_snapshot` (accessibility YAML), `browser_text` |
-| Act | `browser_act` (one action + diff) | `browser_navigate` / `browser_click` / `browser_type` / `browser_press` / `browser_eval` / `browser_wait` |
+| Act | `browser_act` (one action + diff) | `browser_navigate` / `browser_click` / `browser_upload` / `browser_download` / `browser_type` / `browser_press` / `browser_eval` / `browser_wait` |
 | Evidence | `browser_read`, `browser_evidence` | `browser_screenshot`, `browser_console`, `browser_network`, `browser_artifacts` |
 | Close | `browser_session action=close` | `browser_close` |
 

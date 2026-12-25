@@ -104,7 +104,7 @@ export async function createHarness({
         }
       }
       disposers.length = 0;
-      rmSync(dshHome, { recursive: true, force: true });
+      rmSync(dshHome, { recursive: true, force: true, maxRetries: 5 });
     },
   };
 }
